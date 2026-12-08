@@ -12,6 +12,10 @@ RELEASE_DIR=""
 REPO_ROOT=""
 INSTALLER_DIR=""
 UEFI_IMG="${UEFI_IMG:-}"
+UEFI_IMG_CUSTOM=0
+[[ -n "$UEFI_IMG" ]] && UEFI_IMG_CUSTOM=1
+UEFI_IMG_EXPLICIT=0
+UEFI_FD_OVERRIDE=""
 WORK_DIR_OVERRIDE="${WORK_DIR:-}"
 
 # Official Microsoft static CDN for Windows 11 ARM64 (en-US, multi-edition, 6.80 GiB)
@@ -41,7 +45,7 @@ Usage: ./install.sh [options]
   --action install|update-drivers
                             Action: fresh install or update all drivers + UEFI (default: interactive prompt)
   --update-drivers          Shorthand for --action update-drivers (update all drivers + UEFI)
-  --ram 8|12                Tablet RAM variant: 8GB or 12GB (selects UEFI memory map, default: interactive prompt)
+  --ram 8|12|24             8/12GB release variants; 24GB is experimental and requires explicit --uefi
   --mode dual|single        Layout mode (default: interactive prompt)
   --win-gb <GB>             Windows partition size in GB for dual-boot fresh install (default: 64)
   --repartition yes|no      Resize userdata in dual-boot fresh install (default: yes)
@@ -52,6 +56,7 @@ Usage: ./install.sh [options]
   --download-iso            Automatically download official en-US Windows 11 ARM64 ISO from Microsoft CDN
   --index <N>               WIM edition index for fresh install (default: auto-detect Pro / IoT Enterprise LTSC from ISO)
   --uefi <path/to/uefi.img> Override UEFI image (default: dist/UEFI-sheng.img or dist/UEFI-sheng-12gb.img)
+  --uefi-fd <path/to/uefi.fd> Matching custom FD; required with a custom --uefi for dualboot/auto
   --flash-uefi dualboot|auto|legacy-slot|no
                             UEFI flash mode:
                               dualboot    = (recommended permanent install; alias: yes) Single-slot Multi-OS Sharky Boot Menu (patches active HyperOS boot_<slot> in-place inside WinPE, preserving stock HyperOS kernel & returning to Sharky Boot Menu on every reboot!)
@@ -78,7 +83,8 @@ while [[ $# -gt 0 ]]; do
     --iso) ISO_PATH="$2"; shift 2 ;;
     --download-iso) AUTO_DOWNLOAD_ISO=1; shift ;;
     --index) WIM_INDEX="$2"; shift 2 ;;
-    --uefi) UEFI_IMG="$2"; shift 2 ;;
+    --uefi) UEFI_IMG="$2"; UEFI_IMG_CUSTOM=1; UEFI_IMG_EXPLICIT=1; shift 2 ;;
+    --uefi-fd) UEFI_FD_OVERRIDE="$2"; shift 2 ;;
     --flash-uefi) FLASH_UEFI="$2"; shift 2 ;;
     --non-interactive) NON_INTERACTIVE=1; shift ;;
     --dry-run) SKIP_FLASH=1; shift ;;
@@ -86,6 +92,48 @@ while [[ $# -gt 0 ]]; do
     *) echo "Unknown option: $1"; usage; exit 1 ;;
   esac
 done
+
+# Check custom firmware before tool discovery or a multi-gigabyte ISO download.
+# An IMG override must never silently pick up an 8/12GB FD for permanent boot.
+validate_custom_uefi() {
+  local flash_mode="${FLASH_UEFI:-}"
+  case "${RAM_GB:-}" in
+    ""|8|12|24) ;;
+    *) echo "[ERROR] Invalid --ram '$RAM_GB' (expected 8, 12, or experimental 24)."; return 1 ;;
+  esac
+  if [[ "$RAM_GB" == "24" && "$UEFI_IMG_EXPLICIT" != "1" ]]; then
+    echo "[ERROR] Experimental --ram 24 requires an explicit --uefi <custom.img>; no 24GB image is bundled."
+    return 1
+  fi
+  if [[ "$UEFI_IMG_CUSTOM" == "1" && ! -f "$UEFI_IMG" ]]; then
+    echo "[ERROR] Custom UEFI image not found: $UEFI_IMG"
+    return 1
+  fi
+  if [[ -n "$UEFI_FD_OVERRIDE" ]]; then
+    if [[ "$UEFI_IMG_CUSTOM" != "1" ]]; then
+      echo "[ERROR] --uefi-fd requires a matching custom --uefi image."
+      return 1
+    fi
+    if [[ ! -f "$UEFI_FD_OVERRIDE" ]]; then
+      echo "[ERROR] Custom UEFI FD not found: $UEFI_FD_OVERRIDE"
+      return 1
+    fi
+  fi
+  if [[ -z "$flash_mode" && "$ACTION" == "update-drivers" ]]; then
+    flash_mode="auto"
+  fi
+  case "$flash_mode" in
+    dualboot|auto|yes)
+      if [[ "$UEFI_IMG_CUSTOM" == "1" && -z "$UEFI_FD_OVERRIDE" ]]; then
+        echo "[ERROR] Custom UEFI in '$flash_mode' mode requires --uefi-fd from the same build."
+        echo "        Use --flash-uefi no for temporary boot with only the IMG."
+        return 1
+      fi
+      ;;
+  esac
+  return 0
+}
+validate_custom_uefi
 
 echo "========================================================================"
 echo "  WinSheng One-Click Windows 11 26H2 ARM64 Installer (Xiaomi Pad 6S Pro)"
@@ -273,6 +321,7 @@ if [[ "$NON_INTERACTIVE" == "0" ]]; then
     echo "Select tablet RAM variant / 请选择平板内存版本 (UEFI Memory Map):"
     echo "  1) 8GB RAM  (UEFI-sheng.img)"
     echo "  2) 12GB RAM (UEFI-sheng-12gb.img)"
+    echo "  Experimental 24GB: use --ram 24 --uefi <custom.img> on the command line."
     read -rp "Enter choice [1/2] (default 1): " ram_choice
     case "${ram_choice:-1}" in
       1) RAM_GB="8" ;;
@@ -358,6 +407,9 @@ if [[ "$NON_INTERACTIVE" == "0" ]]; then
   fi
 fi
 
+# Recheck after interactive selection, before any ISO download.
+validate_custom_uefi
+
 download_official_iso() {
   mkdir -p "$WORK_DIR"
   local dst="$WORK_DIR/$DEFAULT_WIN11_ISO_NAME"
@@ -402,8 +454,8 @@ if [[ "$ACTION" != "install" && "$ACTION" != "update-drivers" ]]; then
   exit 1
 fi
 RAM_GB="${RAM_GB:-8}"
-if [[ "$RAM_GB" != "8" && "$RAM_GB" != "12" ]]; then
-  echo "[ERROR] Invalid --ram '$RAM_GB' (expected '8' or '12')."
+if [[ "$RAM_GB" != "8" && "$RAM_GB" != "12" && "$RAM_GB" != "24" ]]; then
+  echo "[ERROR] Invalid --ram '$RAM_GB' (expected 8, 12, or experimental 24)."
   exit 1
 fi
 if [[ -z "$UEFI_IMG" ]]; then
@@ -414,10 +466,13 @@ if [[ -z "$UEFI_IMG" ]]; then
   fi
 fi
 DUALBOOT_SHIM="$REPO_ROOT/dist/BootShim.Dualboot.bin"
-if [[ "$RAM_GB" == "12" ]]; then
-  UEFI_FD="$REPO_ROOT/dist/SILICIUM_UEFI_12GB.fd"
-else
-  UEFI_FD="$REPO_ROOT/dist/SILICIUM_UEFI.fd"
+UEFI_FD="$UEFI_FD_OVERRIDE"
+if [[ -z "$UEFI_FD" && "$UEFI_IMG_CUSTOM" == "0" ]]; then
+  if [[ "$RAM_GB" == "12" ]]; then
+    UEFI_FD="$REPO_ROOT/dist/SILICIUM_UEFI_12GB.fd"
+  else
+    UEFI_FD="$REPO_ROOT/dist/SILICIUM_UEFI.fd"
+  fi
 fi
 MODE="${MODE:-dual}"
 if [[ "$ACTION" == "update-drivers" ]]; then
@@ -447,9 +502,9 @@ fi
 if [[ "$ACTION" == "install" && "$FLASH_UEFI" == "auto" ]]; then
   FLASH_UEFI="no"
 fi
-if [[ "$FLASH_UEFI" == "dualboot" ]]; then
+if [[ "$FLASH_UEFI" == "dualboot" || ("$FLASH_UEFI" == "auto" && "$UEFI_IMG_CUSTOM" == "1") ]]; then
   if [[ ! -f "$DUALBOOT_SHIM" || ! -f "$UEFI_FD" ]]; then
-    echo "[ERROR] Single-slot Dualboot requires dist/BootShim.Dualboot.bin and $(basename "$UEFI_FD")!"
+    echo "[ERROR] UEFI '$FLASH_UEFI' mode requires dist/BootShim.Dualboot.bin and $UEFI_FD!"
     exit 1
   fi
 fi
@@ -472,6 +527,10 @@ echo ""
 echo "Configuration Summary:"
 echo "  Action      : $([[ "$ACTION" == "update-drivers" ]] && echo 'update-drivers (Update All Drivers + UEFI)' || echo "$ACTION")"
 echo "  RAM / UEFI  : ${RAM_GB}GB ($(basename "$UEFI_IMG"))"
+[[ "$RAM_GB" == "24" ]] && echo "  24GB Status : Experimental custom firmware; validate the device memory map before flashing."
+if [[ "$FLASH_UEFI" == "dualboot" || "$FLASH_UEFI" == "auto" ]]; then
+  echo "  UEFI FD     : ${UEFI_FD:-<none>}"
+fi
 echo "  UEFI Flash  : $UEFI_FLASH_DESC"
 echo "  Mode        : $MODE"
 if [[ "$ACTION" == "install" ]]; then

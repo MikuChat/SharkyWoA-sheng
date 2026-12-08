@@ -1,0 +1,1338 @@
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index c4c6de5..d937dc0 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -200,6 +200,7 @@ jobs:
+ 
+           # 5a. Install authoritative Sheng MemoryMapLib, ShengPlatformSecLib (SMMU bypass + daily/test switch), and ShengBootGuardDxe
+           shutil.copy2("winuefi/Library/MemoryMapLib/MemoryMapLib.c", pkg / "Library/MemoryMapLib/MemoryMapLib.c")
++          shutil.copy2("winuefi/Library/MemoryMapLib/ShengMemoryProbe.h", pkg / "Library/MemoryMapLib/ShengMemoryProbe.h")
+           shutil.copy2("winuefi/Library/ShengPlatformSecLib/ShengPlatformSecLib.c", pkg / "Library/ShengPlatformSecLib/ShengPlatformSecLib.c")
+           shutil.copy2("winuefi/Drivers/ShengBootGuardDxe/ShengBootGuardDxe.c", pkg / "Drivers/ShengBootGuardDxe/ShengBootGuardDxe.c")
+ 
+diff --git a/Include/ShengAutoBoot.c b/Include/ShengAutoBoot.c
+index 675616a..7305936 100644
+--- a/Include/ShengAutoBoot.c
++++ b/Include/ShengAutoBoot.c
+@@ -15,6 +15,9 @@
+ #include <Protocol/UfsDeviceConfig.h>
+ #include <Protocol/UfsHostController.h>
+ #include "ShengBootGuard.h"
++#if defined(SHENG_24GB_CONSERVATIVE_PROBE) && defined(SHENG_FASTBOOT_TEST_BUILD)
++#error "24GB probe must not enable the fastboot-test BCB/watchdog path"
++#endif
+ #define SHARKY_UEFI_TYPES 1
+ #include "SharkyBootMenu.h"
+ #include "SharkyBootConfig.h"
+@@ -1238,6 +1241,20 @@ ShengFindBestEfiInDir (IN EFI_FILE_PROTOCOL *Dir, OUT CHAR8 *OutFileName, IN UIN
+   return (BestScore > 0U);
+ }
+ 
++#ifdef SHENG_24GB_CONSERVATIVE_PROBE
++#define SHENG_MENU_SELECTION_BLOCKED  0xFFFFFFFFU
++
++/* Never return a blocked/failed probe into the generic BDS automatic boot path. */
++STATIC VOID
++ShengProbeBlockAutoBoot (IN CONST CHAR8 *Reason)
++{
++  DEBUG ((DEBUG_ERROR, "[MEMPROBE] Automatic boot blocked: %a; reset manually\n", Reason));
++  for (;;) {
++    gBS->Stall (1000000);
++  }
++}
++#endif
++
+ /* Full-screen GOP Sharky Boot Menu using dynamic Inter ASCII labels. */
+ STATIC UINT32
+ ShengShowDynamicBootMenu (
+@@ -1248,10 +1265,29 @@ ShengShowDynamicBootMenu (
+   IN BOOLEAN                 AutoBootImmediate
+   )
+ {
++#ifdef SHENG_24GB_CONSERVATIVE_PROBE
++  /* Ignore both an existing disk config timeout and the unattended WinPE fast path.
++   * A probe must require an explicit key selection before starting any OS loader. */
++  AutoBootImmediate = FALSE;
++  TimeoutSec = 0U;
++  EFI_SIMPLE_TEXT_INPUT_PROTOCOL *ProbeInput = NULL;
++  BOOLEAN ProbeHasInput = (gST != NULL && gST->ConIn != NULL && gST->ConIn->ReadKeyStroke != NULL);
++  if (!ProbeHasInput && gST != NULL &&
++      !EFI_ERROR (gBS->LocateProtocol (&gEfiSimpleTextInProtocolGuid, NULL, (VOID **)&ProbeInput))) {
++    ProbeHasInput = (ProbeInput != NULL && ProbeInput->ReadKeyStroke != NULL);
++  }
++  if (!ProbeHasInput) {
++    return SHENG_MENU_SELECTION_BLOCKED;
++  }
++#endif
+   EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop = ShengLocateGop ();
+   if (ItemCount == 0U) {
+     ShengClearScreenToBlack (Gop);
++#ifdef SHENG_24GB_CONSERVATIVE_PROBE
++    return SHENG_MENU_SELECTION_BLOCKED;
++#else
+     return 0U;
++#endif
+   }
+   if (DefaultIndex >= ItemCount) {
+     DefaultIndex = 0U;
+@@ -1334,6 +1370,13 @@ ShengShowDynamicBootMenu (
+     }
+   }
+ 
++#ifdef SHENG_24GB_CONSERVATIVE_PROBE
++  if (!UseGop && (gST == NULL || gST->ConOut == NULL || gST->ConOut->OutputString == NULL)) {
++    if (BltBuf != NULL) { FreePool (BltBuf); }
++    return SHENG_MENU_SELECTION_BLOCKED;
++  }
++#endif
++
+   UINT32  Selected = DefaultIndex;
+   BOOLEAN Countdown = (TimeoutSec > 0U);
+   UINT32  ElapsedSlices = 0U;
+@@ -1484,8 +1527,14 @@ ShengTryBootFromAllFs (VOID)
+   DEBUG ((DEBUG_ERROR, "[WIN] 2. UFS=%u SCSI=%u BLK=%u FS=%u\n",
+           (UINT32)UfsCount, (UINT32)ScsiCount, (UINT32)BlkCount, (UINT32)FsCount));
+ 
++#ifdef SHENG_24GB_CONSERVATIVE_PROBE
++  DEBUG ((DEBUG_ERROR, "[MEMPROBE] Skipping automatic GPT repair and boot-slot migration\n"));
++  (VOID)ShengRepairAllUfsGptHeaders;
++  (VOID)ShengAutoMigrateLegacyToDualbootSlot;
++#else
+   ShengRepairAllUfsGptHeaders ();
+   ShengAutoMigrateLegacyToDualbootSlot ();
++#endif
+ 
+   /* Dynamic OS discovery across all mounted FAT32 volumes + NVRAM + UFS boot slots */
+   SHARKY_BOOT_CFG Cfg;
+@@ -1731,6 +1780,12 @@ ShengTryBootFromAllFs (VOID)
+   /* Preserve unattended WinPE staging fast-path when ONLY WinPE is staged (no Win11/Linux) */
+   BOOLEAN AutoWinPeFast = (!HasWin11 && HasWinPe && !HasOtherEfi && ItemCount > 0 && Items[0].Action == SharkyActionEfi);
+   UINT32 ChosenIdx = ShengShowDynamicBootMenu (Items, ItemCount, DefaultIdx, Cfg.TimeoutSec, AutoWinPeFast);
++#ifdef SHENG_24GB_CONSERVATIVE_PROBE
++  if (ChosenIdx == SHENG_MENU_SELECTION_BLOCKED || ChosenIdx >= ItemCount) {
++    if (Handles != NULL) { FreePool (Handles); }
++    ShengProbeBlockAutoBoot ("menu needs a usable display and keyboard");
++  }
++#endif
+   SHARKY_MENU_ITEM *Chosen = &Items[ChosenIdx];
+ 
+   if (Chosen->Action == SharkyActionHyperOs) {
+@@ -1745,7 +1800,11 @@ ShengTryBootFromAllFs (VOID)
+   }
+ 
+   /* Refresh active UEFI/Dualboot slot tries_remaining=7 & successful=1 before chainloading EFI OS */
++#ifndef SHENG_24GB_CONSERVATIVE_PROBE
+   ShengRefreshActiveSlotABootAttrs ();
++#else
++  (VOID)ShengRefreshActiveSlotABootAttrs;
++#endif
+ 
+   EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *Fs = NULL;
+   EFI_FILE_PROTOCOL *Root = NULL;
+@@ -1787,4 +1846,7 @@ ShengTryBootFromAllFs (VOID)
+     gBS->Stall (15000000);
+   }
+   if (Handles != NULL) { FreePool (Handles); }
++#ifdef SHENG_24GB_CONSERVATIVE_PROBE
++  ShengProbeBlockAutoBoot ("selected EFI loader failed or returned");
++#endif
+ }
+diff --git a/Library/MemoryMapLib/MemoryMapLib.c b/Library/MemoryMapLib/MemoryMapLib.c
+index 018e4af..e5c2715 100644
+--- a/Library/MemoryMapLib/MemoryMapLib.c
++++ b/Library/MemoryMapLib/MemoryMapLib.c
+@@ -6,6 +6,19 @@
+ #include <Library/BaseMemoryLib.h>
+ #include <Library/FdtLib.h>
+ #include "ShengMemoryMap.h"
++#include "ShengMemoryProbe.h"
++
++// Opt-in bring-up policy for a modified 24 GiB device. This is not a new static
++// layout: every free range and its upper bound must still come from live firmware.
++#ifdef SHENG_24GB_CONSERVATIVE_PROBE
++#define SHENG_BANK1_LOW_CUT_BASE 0x880000000ULL
++#define SHENG_PROBE_GIB         0x40000000ULL
++#define SHENG_PROBE_BYTES       (24ULL * SHENG_PROBE_GIB)
++STATIC UINT64 mProbeReportedBytes;
++STATIC SHENG_MEMORY_PROBE_STATUS mProbeStatus = ShengMemoryProbeRejected;
++#else
++#define SHENG_BANK1_LOW_CUT_BASE 0x8B8700000ULL
++#endif
+ 
+ STATIC EFI_MEMORY_REGION_DESCRIPTOR gMemoryDescriptor[] = {
+   {"hyp-region@80000000", 0x80000000, 0x00A00000, HobOnlyNoCacheSetting, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},
+@@ -59,7 +72,7 @@ STATIC EFI_MEMORY_REGION_DESCRIPTOR gMemoryDescriptor[] = {
+   // 0x80000000..0x100000000, which the SMEM RAM partition table lists as SDRAM. UEFI accepted these on hardware.
+   {"DRAM gap 0xC7CC0000", 0xC7CC0000, 0x05040000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
+   {"DRAM gap 0xCCF80000", 0xCCF80000, 0x07D80000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
+-#ifdef SHENG_12GB_MEMORY_MAP
++#if defined (SHENG_12GB_MEMORY_MAP) || defined (SHENG_24GB_CONSERVATIVE_PROBE)
+   // Keep this range reserved in the boot-tested 12 GiB layout.
+   {"DRAM gap 0xE7CB0000", 0xE7CB0000, 0x0BB50000, HobOnlyNoCacheSetting, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},
+ #else
+@@ -316,6 +329,11 @@ ShengPrepareMemoryMapFromSmem (VOID)
+   SHENG_RAM_RANGE Free[SHENG_RANGE_LIMIT];
+   UINTN FreeCount = 0, Count = 0;
+   BOOLEAN HasHighBank = FALSE;
++#ifdef SHENG_24GB_CONSERVATIVE_PROBE
++  SHENG_RAM_RANGE Reported[SHENG_RANGE_LIMIT];
++  UINTN ReportedCount = 0;
++  UINT64 ReportedBytes = 0;
++#endif
+ 
+   if (!ShengSmemFindItem402 (&Tbl, &TblSz) || Tbl == NULL || TblSz < 24U) { return; }
+   UINT32 Magic1   = ReadUnaligned32 ((CONST UINT32 *)(Tbl + 0U));
+@@ -337,12 +355,30 @@ ShengPrepareMemoryMapFromSmem (VOID)
+     UINT64 UseLen   = Size;
+     if (Version == 2U) {
+       UINT64 AvailLen = ReadUnaligned64 ((CONST UINT64 *)(E + 64U));
++#ifdef SHENG_24GB_CONSERVATIVE_PROBE
++      if (AvailLen > Size) { return; }
++#endif
+       if (AvailLen != 0ULL && AvailLen <= Size) { UseLen = AvailLen; }
+     }
+     if (Category != SHENG_RAM_PART_SDRAM || Type != SHENG_RAM_PART_SYS_MEMORY || UseLen == 0ULL) {
+       continue;
+     }
+     if (UseLen > MAX_UINT64 - Start) { return; }
++#ifdef SHENG_24GB_CONSERVATIVE_PROBE
++    // Item 402 has no independent installed-capacity field. Accept only an
++    // unambiguous, non-overlapping 24 GiB raw system-RAM report; AvailableLength
++    // may be smaller, but may never be used to invent memory beyond Size.
++    if (Size > MAX_UINT64 - Start || UseLen > Size ||
++        Size > SHENG_PROBE_BYTES - ReportedBytes) { return; }
++    if (!((Start >= 0x80000000ULL && Start + Size <= 0x100000000ULL) ||
++          (Start >= 0x880000000ULL && Start + Size <= 0x1000000000ULL))) { return; }
++    for (UINTN J = 0; J < ReportedCount; J++) {
++      if (Start < Reported[J].End && Start + Size > Reported[J].Base) { return; }
++    }
++    if (ReportedCount == SHENG_RANGE_LIMIT) { return; }
++    Reported[ReportedCount++] = (SHENG_RAM_RANGE){Start, Start + Size};
++    ReportedBytes += Size;
++#endif
+     UINT64 Base = (Start + SHENG_PAGE_MASK) & ~SHENG_PAGE_MASK;
+     UINT64 End  = (Start + UseLen) & ~SHENG_PAGE_MASK;
+     if (Base >= End) { continue; }
+@@ -355,6 +391,10 @@ ShengPrepareMemoryMapFromSmem (VOID)
+     Free[FreeCount++] = (SHENG_RAM_RANGE){Base, End};
+   }
+   if (!HasHighBank || FreeCount == 0) { return; }
++#ifdef SHENG_24GB_CONSERVATIVE_PROBE
++  if (ReportedBytes != SHENG_PROBE_BYTES) { return; }
++  mProbeReportedBytes = ReportedBytes;
++#endif
+ 
+   /* Keep all firmware/ADSP/TZ/Display/UEFI regions (<0xBAB00000) and known hardware-locked
+    * carveouts strictly out of Free[] across 8/12/16/24 GiB SKUs. */
+@@ -362,7 +402,7 @@ ShengPrepareMemoryMapFromSmem (VOID)
+       !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xD0000000ULL, 0xD0010000ULL}) ||
+       !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xD4D00000ULL, 0xD8000000ULL}) ||
+       !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xF3800000ULL, 0x100000000ULL}) ||
+-      !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0x8B8700000ULL, 0x8C0000000ULL})) {
++      !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){SHENG_BANK1_LOW_CUT_BASE, 0x8C0000000ULL})) {
+     return;
+   }
+   for (UINTN I = 0; I < ARRAY_SIZE (gMemoryDescriptor); I++) {
+@@ -436,6 +476,11 @@ ShengPrepareMemoryMapFromFdt (IN CONST VOID *Fdt)
+       !ShengTwoCells (Fdt, Root, "#address-cells") || !ShengTwoCells (Fdt, Root, "#size-cells") ||
+       !ShengTwoCells (Fdt, Res, "#address-cells") || !ShengTwoCells (Fdt, Res, "#size-cells")) { return; }
+   Value = FdtGetProp (Fdt, Memory, "ddr_size", &Length);
++#ifdef SHENG_24GB_CONSERVATIVE_PROBE
++  // reg can omit holes, so it need not total exactly 24 GiB. Require the live
++  // capacity declaration as well as a plausible, independently summed bank list.
++  if (Value == NULL || Length != 4 || Fdt32ToCpu (ReadUnaligned32 (Value)) != 24U) { return; }
++#endif
+   if ((Value != NULL && (Length != 4 || Fdt32ToCpu (ReadUnaligned32 (Value)) < 4 ||
+                          Fdt32ToCpu (ReadUnaligned32 (Value)) > 32)) ||
+       !ShengEnabled (Fdt, Memory) || !ShengRanges (Fdt, Memory, Free, &FreeCount) ||
+@@ -444,6 +489,9 @@ ShengPrepareMemoryMapFromFdt (IN CONST VOID *Fdt)
+   BOOLEAN HasInitrd = ShengInitrd (Fdt, &Inputs[0]);
+   BOOLEAN HasHighBank = FALSE;
+   UINT64 HighBankTop = 0;
++#ifdef SHENG_24GB_CONSERVATIVE_PROBE
++  UINT64 ReportedBytes = 0;
++#endif
+   for (UINTN I = 0; I < FreeCount; I++) {
+     UINT64 Base = Free[I].Base;
+     UINT64 End = Free[I].End;
+@@ -454,8 +502,16 @@ ShengPrepareMemoryMapFromFdt (IN CONST VOID *Fdt)
+     for (UINTN J = 0; J < I; J++) {
+       if (Base < Free[J].End && End > Free[J].Base) { return; }
+     }
++#ifdef SHENG_24GB_CONSERVATIVE_PROBE
++    if (End - Base > SHENG_PROBE_BYTES - ReportedBytes) { return; }
++    ReportedBytes += End - Base;
++#endif
+   }
+   if (!HasHighBank) { return; }
++#ifdef SHENG_24GB_CONSERVATIVE_PROBE
++  if (ReportedBytes < 23ULL * SHENG_PROBE_GIB || ReportedBytes > SHENG_PROBE_BYTES) { return; }
++  mProbeReportedBytes = ReportedBytes;
++#endif
+   for (INT32 Node = FdtFirstSubnode (Fdt, Res); Node >= 0; Node = FdtNextSubnode (Fdt, Node)) {
+     if (ShengEnabled (Fdt, Node) && !ShengRanges (Fdt, Node, Reserved, &ReservedCount)) { return; }
+   }
+@@ -490,7 +546,7 @@ ShengPrepareMemoryMapFromFdt (IN CONST VOID *Fdt)
+       !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xd0000000ULL, 0xd0010000ULL}) ||
+       !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xd4d00000ULL, 0xd8000000ULL}) ||
+       !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0xf3800000ULL, 0xff800000ULL}) ||
+-      !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){0x8B8700000ULL, 0x8c0000000ULL}) ||
++      !ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){SHENG_BANK1_LOW_CUT_BASE, 0x8c0000000ULL}) ||
+       (UINT64)(UINTN)Fdt > MAX_UINT64 - Total - SHENG_PAGE_MASK) { return; }
+   Inputs[1] = (SHENG_RAM_RANGE){(UINT64)(UINTN)Fdt, (UINT64)(UINTN)Fdt + Total};
+   for (UINTN I = 0; I < ARRAY_SIZE (Inputs); I++) {
+@@ -514,6 +570,11 @@ ShengPrepareMemoryMapFromFdt (IN CONST VOID *Fdt)
+       AsciiStrCmp (D.Name, "RSRV1") == 0 || AsciiStrCmp (D.Name, "PIL Reserved gap1") == 0 ||
+       AsciiStrCmp (D.Name, "NOMAP FFE00000") == 0 ||
+       (MpssDisabled && AsciiStrCmp (D.Name, "PIL Reserved gap0") == 0);
++#ifdef SHENG_24GB_CONSERVATIVE_PROBE
++    // First bring-up keeps every static firmware reservation, even where the
++    // normal build can reclaim it. Missing reservations are not proof of safety.
++    Reclaim = FALSE;
++#endif
+     // Existing free memory is also bounded by the live bank table. In particular,
+     // the stale 0xe671d000 run must not include the inaccessible firmware gap.
+     BOOLEAN ExistingFree = D.MemoryType == Conv && D.ResourceType == SYS_MEM;
+@@ -584,12 +645,55 @@ VOID
+ ShengPrepareMemoryMap (IN CONST VOID *Fdt)
+ {
+   mPreparedCount = 0;
++#ifdef SHENG_24GB_CONSERVATIVE_PROBE
++  mProbeStatus = ShengMemoryProbeRejected;
++  mProbeReportedBytes = 0;
++#endif
+   ShengPrepareMemoryMapFromFdt (Fdt);
+   if (mPreparedCount == 0) {
++#if !defined (SHENG_24GB_CONSERVATIVE_PROBE) || defined (SHENG_24GB_ALLOW_SMEM_FALLBACK)
++#ifdef SHENG_24GB_CONSERVATIVE_PROBE
++    mProbeReportedBytes = 0;
++#endif
+     ShengPrepareMemoryMapFromSmem ();
++#ifdef SHENG_24GB_CONSERVATIVE_PROBE
++    if (mPreparedCount != 0) { mProbeStatus = ShengMemoryProbeSmem; }
++#endif
++#else
++    // A rejected FDT may still contain essential reserved-memory / initrd
++    // exclusions. SMEM cannot reproduce those; first probe must fail closed.
++    (VOID)ShengPrepareMemoryMapFromSmem;
++#endif
++  } else {
++#ifdef SHENG_24GB_CONSERVATIVE_PROBE
++    mProbeStatus = ShengMemoryProbeFdt;
++#endif
+   }
+ }
+ 
++SHENG_MEMORY_PROBE_STATUS
++ShengGetMemoryProbeStatus (OUT UINT64 *ReportedBytes)
++{
++#ifdef SHENG_24GB_CONSERVATIVE_PROBE
++  *ReportedBytes = mProbeReportedBytes;
++  return mProbeStatus;
++#else
++  *ReportedBytes = 0;
++  return ShengMemoryProbeDisabled;
++#endif
++}
++
++VOID
++ShengRequirePreparedMemoryMap (VOID)
++{
++#ifdef SHENG_24GB_CONSERVATIVE_PROBE
++  // PlatformInitialize calls this before returning to SEC / MemoryPeim. Early
++  // serial logging can still look up static framebuffer metadata, but failed
++  // discovery can never proceed to creation of memory-allocation HOBs.
++  if (mPreparedCount == 0) { CpuDeadLoop (); }
++#endif
++}
++
+ VOID
+ GetMemoryMap (
+   OUT EFI_MEMORY_REGION_DESCRIPTOR **MemoryDescriptor,
+diff --git a/Library/MemoryMapLib/ShengMemoryProbe.h b/Library/MemoryMapLib/ShengMemoryProbe.h
+new file mode 100644
+index 0000000..60d3bfc
+--- /dev/null
++++ b/Library/MemoryMapLib/ShengMemoryProbe.h
+@@ -0,0 +1,20 @@
++// SPDX-License-Identifier: BSD-3-Clause
++#ifndef SHENG_MEMORY_PROBE_H
++#define SHENG_MEMORY_PROBE_H
++
++#include <Library/MemoryMapLib.h>
++
++typedef enum {
++  ShengMemoryProbeDisabled,
++  ShengMemoryProbeFdt,
++  ShengMemoryProbeSmem,
++  ShengMemoryProbeRejected
++} SHENG_MEMORY_PROBE_STATUS;
++
++SHENG_MEMORY_PROBE_STATUS
++ShengGetMemoryProbeStatus (OUT UINT64 *ReportedBytes);
++
++VOID
++ShengRequirePreparedMemoryMap (VOID);
++
++#endif
+diff --git a/Library/ShengPlatformSecLib/ShengPlatformSecLib.c b/Library/ShengPlatformSecLib/ShengPlatformSecLib.c
+index 855f8e8..b15d10c 100644
+--- a/Library/ShengPlatformSecLib/ShengPlatformSecLib.c
++++ b/Library/ShengPlatformSecLib/ShengPlatformSecLib.c
+@@ -7,6 +7,7 @@
+ #include <Library/MemoryMapLib.h>
+ #include "../../Include/ShengBootGuard.h"
+ #include "../MemoryMapLib/ShengMemoryMap.h"
++#include "../MemoryMapLib/ShengMemoryProbe.h"
+ 
+ extern UINT64 gSecEntryArg0;
+ 
+@@ -196,6 +197,17 @@ PlatformInitialize (VOID)
+    * across HyperOS 1, 2, and 3 without ever entering 9008. */
+   DEBUG ((DEBUG_ERROR, "Sheng boot: SDAM 0x04 latch disabled (HyperOS 1/2/3 safe), WDT untouched\n"));
+   ShengPrepareMemoryMap ((CONST VOID *)(UINTN)gSecEntryArg0);
++  {
++    UINT64 ReportedBytes;
++    SHENG_MEMORY_PROBE_STATUS Probe = ShengGetMemoryProbeStatus (&ReportedBytes);
++    if (Probe == ShengMemoryProbeRejected) {
++      DEBUG ((DEBUG_ERROR, "[MEMPROBE] STOP: no validated 24 GiB live map; static allocation fallback disabled\n"));
++    } else if (Probe != ShengMemoryProbeDisabled) {
++      DEBUG ((DEBUG_ERROR, "[MEMPROBE] source=%a rawMiB=%Lu bank1-low excluded\n",
++              Probe == ShengMemoryProbeFdt ? "FDT" : "SMEM402", ReportedBytes >> 20));
++    }
++    ShengRequirePreparedMemoryMap ();
++  }
+   {
+     EFI_MEMORY_REGION_DESCRIPTOR *Desc = NULL;
+     UINT8 DescCnt = 0;
+diff --git a/README.md b/README.md
+index 988cbca..e72992e 100644
+--- a/README.md
++++ b/README.md
+@@ -30,6 +30,79 @@ docker exec -e SHENG_12GB_MEMORY_MAP=1 winuefi-builder bash /winuefi/scripts/bui
+ 
+ The resulting images in `out_local/` are intended for the 12 GiB model. Builds without this option use the standard 8 GiB fallback.
+ 
++## Experimental 24 GiB conservative probe
++
++This opt-in build is for investigating a **physically modified** sheng. It has
++host-tested memory-selection logic, but has not been booted or memory-tested on
++24 GiB hardware. It is not a production installation image.
++
++```bash
++docker exec -e SHENG_24GB_CONSERVATIVE_PROBE=1 winuefi-builder bash /winuefi/scripts/build_local.sh
++```
++
++The existing local build container must already contain the upstream build
++environment. Outputs are isolated under `out_probe_24gb/`:
++
++- `UEFI-sheng-24gb-probe.img`
++- `SILICIUM_UEFI_24GB_PROBE.fd`
++- `BootShim.Dualboot.bin`
++
++The switch is mutually exclusive with `SHENG_12GB_MEMORY_MAP=1`. The normal
++8/12 GiB build paths retain their existing behavior. The probe does not build the
++fastboot-test variant that pre-arms a misc BCB recovery command.
++
++The first probe accepts only the live ABL FDT. It requires
++`ddr_size=24` and non-overlapping RAM banks totaling 23–24 GiB: bank descriptions
++can already exclude holes. All address bounds come from the live tables, never
++from an assumed 24 GiB endpoint.
++These strict checks can reject a valid modified device with a different firmware
++representation; inspect its raw tables before relaxing them.
++
++For a later, separately audited experiment, adding
++`SHENG_24GB_ALLOW_SMEM_FALLBACK=1` enables SMEM item 402 when FDT preparation
++fails. SMEM has no independent capacity field, so its non-overlapping raw
++SDRAM/system-memory sizes must total exactly 24 GiB. **SMEM does not reproduce
++live FDT reserved-memory, reservation-block, FDT-buffer, or initrd exclusions.**
++That mode keeps the upstream static/known reservations only; compare them with
++the actual device's complete reservations before enabling it. Its outputs are
++separate: `out_probe_24gb_smem/UEFI-sheng-24gb-smem-probe.img` and
++`out_probe_24gb_smem/SILICIUM_UEFI_24GB_SMEM_PROBE.fd`.
++
++The entire `0x880000000..0x8C0000000` window stays unavailable during this first
++probe because the location of the small hardware hole inside it changes between
++known RAM variants. This sacrifices up to 1 GiB instead of guessing the 24 GiB
++hole address. Existing static reservations and live FDT reservations are kept;
++the probe also disables the normal FDT path's optional reservation reclamation.
++
++When the permitted dynamic source does not pass, `[MEMPROBE] STOP` is logged and the CPU stops
++before SEC builds memory-allocation HOBs. Static descriptors remain queryable for
++early framebuffer logging; they are never accepted as an allocation fallback in
++this mode. A stop can appear as a black screen because upstream serial output is
++mirrored to the reserved log buffer. Hardware button recovery is then required.
++
++Automatic GPT repair, boot-slot migration, A/B attribute refresh, unattended
++WinPE startup, and menu countdown are disabled in probe mode. An explicit
++selection with usable input and display is required before starting an OS.
++Booting selected operating systems or choosing recovery actions
++can still write storage; this image is not a general read-only environment.
++
++Before any hardware test, preserve the existing boot partitions and collect the
++device's live FDT, complete `/proc/iomem`, kernel memory-reservation information,
++Android memory total, firmware version, and partition layout. A successful menu
++or desktop boot does not prove the high memory is stable. Check the final EFI
++map, Windows usable memory, and a full-page high-memory stress test afterward.
++
++Run the host policy checks with:
++
++```bash
++python3 tests/test_memory_probe_host.py
++```
++
++These tests compile the actual C map selection with a synthetic FDT/SMEM and
++UBSan, including missing/incorrect capacity, overlapping banks, retained holes,
++invalid SMEM availability, and unchanged normal 8/12 GiB fallback behavior. They
++do not validate DDR training, TrustZone locks, DMA, or real hardware stability.
++
+ ## License
+ 
+ This project is free software: you can redistribute it and/or modify it under the terms of the **GNU Affero General Public License** as published by the Free Software Foundation, either **version 3** of the License, or (at your option) any later version (`AGPL-3.0-or-later`).
+diff --git a/scripts/build_local.sh b/scripts/build_local.sh
+index 70ef441..45f8907 100644
+--- a/scripts/build_local.sh
++++ b/scripts/build_local.sh
+@@ -1,10 +1,17 @@
+ #!/usr/bin/env bash
+ set -euo pipefail
+ # Local build of BOTH daily (UEFI-sheng.img) and test (UEFI-sheng-test.img) inside persistent winuefi-builder container
+-case "${SHENG_12GB_MEMORY_MAP:-0}" in
+-  0|1) ;;
+-  *) echo "SHENG_12GB_MEMORY_MAP must be 0 or 1" >&2; exit 2 ;;
++case "${SHENG_12GB_MEMORY_MAP:-0}:${SHENG_24GB_CONSERVATIVE_PROBE:-0}:${SHENG_24GB_ALLOW_SMEM_FALLBACK:-0}" in
++  0:0:0|1:0:0|0:1:0|0:1:1) ;;
++  *) echo "Choose 12GB or 24GB probe; SMEM fallback is valid only with the 24GB probe" >&2; exit 2 ;;
+ esac
++export SHENG_BUILD_OUT=/winuefi/out_local
++if [[ "${SHENG_24GB_CONSERVATIVE_PROBE:-0}" == 1 ]]; then
++  export SHENG_BUILD_OUT=/winuefi/out_probe_24gb
++  if [[ "${SHENG_24GB_ALLOW_SMEM_FALLBACK:-0}" == 1 ]]; then
++    export SHENG_BUILD_OUT=/winuefi/out_probe_24gb_smem
++  fi
++fi
+ cd /work
+ iasl -p /winuefi/AcpiTables/SSDT_Sheng /winuefi/AcpiTables/SSDT_Sheng.asl
+ python3 - << 'PY'
+@@ -24,15 +31,35 @@ if [[ "${SHENG_12GB_MEMORY_MAP:-0}" == 1 ]]; then
+   mv "${memory_map}.tmp" "$memory_map"
+ fi
+ 
++SHENG_24GB_CONSERVATIVE_PROBE="${SHENG_24GB_CONSERVATIVE_PROBE:-0}" \
++SHENG_24GB_ALLOW_SMEM_FALLBACK="${SHENG_24GB_ALLOW_SMEM_FALLBACK:-0}" python3 - << 'PY'
++import os
++from pathlib import Path
++enabled = os.environ["SHENG_24GB_CONSERVATIVE_PROBE"] == "1"
++marker = "#define SHENG_24GB_CONSERVATIVE_PROBE 1\n"
++smem_marker = "#define SHENG_24GB_ALLOW_SMEM_FALLBACK 1\n"
++allow_smem = os.environ["SHENG_24GB_ALLOW_SMEM_FALLBACK"] == "1"
++for path in (
++    "/work/Platforms/Xiaomi/shengPkg/Library/MemoryMapLib/MemoryMapLib.c",
++    "/work/Silicon/Qualcomm/QcomPkg/Library/PlatformBootManagerLib/PlatformBootManager.c",
++):
++    p = Path(path)
++    text = p.read_text().replace(marker, "").replace(smem_marker, "")
++    prefix = marker if enabled else ""
++    if enabled and allow_smem and p.name == "MemoryMapLib.c":
++        prefix += smem_marker
++    p.write_text(prefix + text)
++PY
++
+ pack_img() {
+   local fd_path="$1"
+   local out_name="$2"
+-  cat /work/BootShim/BootShim.bin "$fd_path" | gzip -9 -c > /winuefi/out_local/uefi.fd.gz
+-  cat /winuefi/out_local/uefi.fd.gz /winuefi/Resources/sheng.dtb > /winuefi/out_local/uefi_kernel_dtb
+-  OUT_IMG="/winuefi/out_local/${out_name}" python3 - << 'PY'
++  cat /work/BootShim/BootShim.bin "$fd_path" | gzip -9 -c > "$SHENG_BUILD_OUT/uefi.fd.gz"
++  cat "$SHENG_BUILD_OUT/uefi.fd.gz" /winuefi/Resources/sheng.dtb > "$SHENG_BUILD_OUT/uefi_kernel_dtb"
++  OUT_IMG="$SHENG_BUILD_OUT/${out_name}" python3 - << 'PY'
+ import os, struct
+ from pathlib import Path
+-k = Path("/winuefi/out_local/uefi_kernel_dtb").read_bytes()
++k = (Path(os.environ["SHENG_BUILD_OUT"]) / "uefi_kernel_dtb").read_bytes()
+ psize = 4096
+ def pad(b):
+     rem = len(b) % psize
+@@ -44,14 +71,14 @@ struct.pack_into("<I", hdr, 40, 4)  # header_version = 4
+ Path(os.environ["OUT_IMG"]).write_bytes(bytes(hdr) + pad(k))
+ print("Packaged v4", os.environ["OUT_IMG"])
+ PY
+-  rm -f /winuefi/out_local/uefi.fd.gz /winuefi/out_local/uefi_kernel_dtb
++  rm -f "$SHENG_BUILD_OUT/uefi.fd.gz" "$SHENG_BUILD_OUT/uefi_kernel_dtb"
+ }
+ 
+ export CLANGPDB_AARCH64_PREFIX=aarch64-linux-gnu-
+-mkdir -p /winuefi/out_local
++mkdir -p "$SHENG_BUILD_OUT"
+ make -C /work/BootShim REQUIRES_KERNEL_HEADER=1 FD_BASE=0xA7100000 FD_SIZE=0x00300000
+ make -C /winuefi/BootShim FD_BASE=0xA7100000 FD_SIZE=0x00300000
+-cp /winuefi/BootShim/BootShim.Dualboot.bin /winuefi/out_local/BootShim.Dualboot.bin
++cp /winuefi/BootShim/BootShim.Dualboot.bin "$SHENG_BUILD_OUT/BootShim.Dualboot.bin"
+ 
+ # 1. Clean shengPkg + patched library objects to prevent stale mtime bugs, then build Daily UEFI-sheng.img
+ rm -rf /work/Build/shengPkg/DEBUG_CLANGPDB/AARCH64/shengPkg \
+@@ -59,6 +86,17 @@ rm -rf /work/Build/shengPkg/DEBUG_CLANGPDB/AARCH64/shengPkg \
+        /work/Build/shengPkg/DEBUG_CLANGPDB/AARCH64/Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib
+ python3 ./build_uefi.py -d sheng -r DEBUG
+ FD=$(find /work/Build/shengPkg -name "*.fd" | head -n 1)
++if [[ "${SHENG_24GB_CONSERVATIVE_PROBE:-0}" == 1 ]]; then
++  if [[ "${SHENG_24GB_ALLOW_SMEM_FALLBACK:-0}" == 1 ]]; then
++    cp "$FD" "$SHENG_BUILD_OUT/SILICIUM_UEFI_24GB_SMEM_PROBE.fd"
++    pack_img "$FD" "UEFI-sheng-24gb-smem-probe.img"
++  else
++    cp "$FD" "$SHENG_BUILD_OUT/SILICIUM_UEFI_24GB_PROBE.fd"
++    pack_img "$FD" "UEFI-sheng-24gb-probe.img"
++  fi
++  echo "EXPERIMENTAL_24GB_PROBE_OK: $SHENG_BUILD_OUT (no fastboot-test/BCB build)"
++  exit 0
++fi
+ cp "$FD" /winuefi/out_local/SILICIUM_UEFI.fd
+ pack_img "$FD" "UEFI-sheng.img"
+ 
+diff --git a/tests/UPSTREAM_TEST_LICENSE.txt b/tests/UPSTREAM_TEST_LICENSE.txt
+new file mode 100644
+index 0000000..df13dfe
+--- /dev/null
++++ b/tests/UPSTREAM_TEST_LICENSE.txt
+@@ -0,0 +1,36 @@
++Copyright (c) Andrei Warkentin. All rights reserved.
++Copyright (c) Apple Inc. All rights reserved.
++Copyright (c) ARM Limited. All rights reserved.
++Copyright (c) Bingxing Wang. All rights reserved.
++Copyright (c) DuoWoA authors. All rights reserved.
++Copyright (c) Intel Corporation. All rights reserved.
++Copyright (c) Linaro Limited. All rights reserved.
++Copyright (c) Microsoft Corporation. All rights reserved.
++Copyright (c) Samuel Tulach. All rights reserved.
++Copyright (c) The Android Open Source Project. All rights reserved.
++Copyright (c) The Linux Foundation. All rights reserved.
++Copyright (c) Travis Geiselbrecht. All rights reserved.
++
++Redistribution and use in source and binary forms, with or without
++modification, are permitted provided that the following conditions
++are met:
++
++* Redistributions of source code must retain the above copyright
++  notice, this list of conditions and the following disclaimer.
++* Redistributions in binary form must reproduce the above copyright
++  notice, this list of conditions and the following disclaimer in
++  the documentation and/or other materials provided with the
++  distribution.
++
++THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
++"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
++LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS
++FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
++COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
++INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
++BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
++LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
++CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
++LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN
++ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
++POSSIBILITY OF SUCH DAMAGE.
+diff --git a/tests/test_memory_probe_host.py b/tests/test_memory_probe_host.py
+new file mode 100644
+index 0000000..0deb0f0
+--- /dev/null
++++ b/tests/test_memory_probe_host.py
+@@ -0,0 +1,477 @@
++#!/usr/bin/env python3
++"""Host tests for the opt-in 24 GiB policy; no hardware memory is accessed.
++
++FDT builder/stubs adapted from UniXNU/uefi-sheng e0dcc1144a02979a356271fa620bddb945475460,
++Platforms/Xiaomi/shengPkg/Library/MemoryMapLib/Test/test_memory_map.py.
++The original BSD-2-Clause notice is retained in UPSTREAM_TEST_LICENSE.txt.
++"""
++from pathlib import Path
++import ctypes
++import struct
++import subprocess
++import tempfile
++import os
++import shutil
++
++MM_DIR = Path(__file__).resolve().parent.parent / "Library" / "MemoryMapLib"
++
++
++def build_fdt(memory_ranges, reserved_nodes, memreserve, initrd_start, initrd_end, mpss_disabled=True, ddr_size=8):
++    """Build a valid v17 FDT matching sheng 8 GiB layout."""
++    strings = bytearray()
++    str_off = {}
++
++    def add_str(s):
++        if s not in str_off:
++            str_off[s] = len(strings)
++            strings.extend(s.encode('ascii') + b'\x00')
++        return str_off[s]
++
++    dt = bytearray()
++
++    def begin_node(name):
++        dt.extend(struct.pack('>I', 1))
++        raw = name.encode('ascii') + b'\x00'
++        dt.extend(raw)
++        while len(dt) % 4:
++            dt.append(0)
++
++    def end_node():
++        dt.extend(struct.pack('>I', 2))
++
++    def prop(name, val):
++        dt.extend(struct.pack('>III', 3, len(val), add_str(name)))
++        dt.extend(val)
++        while len(dt) % 4:
++            dt.append(0)
++
++    begin_node('')
++    prop('#address-cells', struct.pack('>I', 2))
++    prop('#size-cells', struct.pack('>I', 2))
++
++    begin_node('memory')
++    prop('device_type', b'memory\x00')
++    prop('ddr_size', struct.pack('>I', ddr_size))
++    reg = b''.join(struct.pack('>QQ', base, size) for base, size in memory_ranges)
++    prop('reg', reg)
++    end_node()
++
++    begin_node('chosen')
++    prop('linux,initrd-start', struct.pack('>Q', initrd_start))
++    prop('linux,initrd-end', struct.pack('>Q', initrd_end))
++    end_node()
++
++    begin_node('reserved-memory')
++    prop('#address-cells', struct.pack('>I', 2))
++    prop('#size-cells', struct.pack('>I', 2))
++    for name, ranges, status in reserved_nodes:
++        begin_node(name)
++        if ranges:
++            prop('reg', b''.join(struct.pack('>QQ', b, s) for b, s in ranges))
++        if status is not None:
++            prop('status', status.encode('ascii') + b'\x00')
++        end_node()
++    if mpss_disabled:
++        begin_node('mpss_region@89800000')
++        prop('reg', struct.pack('>QQ', 0x89800000, 0x10800000))
++        prop('status', b'disabled\x00')
++        end_node()
++    end_node()
++
++    end_node()
++    dt.extend(struct.pack('>I', 9))  # FDT_END
++
++    rsv = b''.join(struct.pack('>QQ', b, s) for b, s in memreserve) + struct.pack('>QQ', 0, 0)
++    off_rsv = 40
++    off_struct = off_rsv + len(rsv)
++    off_strings = off_struct + len(dt)
++    total = off_strings + len(strings)
++    hdr = struct.pack('>IIIIIIIIII', 0xD00DFEED, total, off_struct, off_strings, off_rsv,
++                      17, 16, 0, len(strings), len(dt))
++    return hdr + rsv + dt + strings
++
++
++class Descriptor(ctypes.Structure):
++    _fields_ = [
++        ('Name', ctypes.c_char * 32),
++        ('Address', ctypes.c_uint64),
++        ('Length', ctypes.c_uint64),
++        ('HobOption', ctypes.c_uint32),
++        ('ResourceType', ctypes.c_uint32),
++        ('ResourceAttribute', ctypes.c_uint32),
++        ('MemoryType', ctypes.c_uint32),
++        ('ArmAttributes', ctypes.c_uint32),
++    ]
++
++
++NO_HOB, ADD_MEM, ADD_DEV, HOB_ONLY = 0, 1, 2, 3
++SYS_MEM, MEM_RES, MMAP_IO = 0, 1, 2
++RESERV, BS_DATA, RT_DATA, CONV, MMIO = 0, 4, 6, 7, 11
++
++
++def compile_host(work: Path, extra_cflags=()):
++    inc = work / 'Library'
++    inc.mkdir(parents=True)
++    (inc / 'MemoryMapLib.h').write_text(r'''
++#pragma once
++#include <stdint.h>
++#include <stddef.h>
++typedef uint8_t UINT8; typedef uint16_t UINT16; typedef uint32_t UINT32; typedef uint64_t UINT64;
++typedef int32_t INT32; typedef size_t UINTN; typedef char CHAR8; typedef int BOOLEAN;
++typedef void VOID; typedef uint64_t EFI_PHYSICAL_ADDRESS;
++#define STATIC static
++#define CONST const
++#define IN
++#define OUT
++#define TRUE 1
++#define FALSE 0
++#define MAX_UINT64 UINT64_MAX
++#define SIZE_4MB (4U * 1024U * 1024U)
++#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
++#define MAX(a, b) ((a) > (b) ? (a) : (b))
++#define MIN(a, b) ((a) < (b) ? (a) : (b))
++#define MAX_ARM_MEMORY_REGION_DESCRIPTOR_COUNT 128
++#define MAX_MEMORY_REGION_NAME_LENGTH 32
++typedef enum { NoHob = 0, AddMem = 1, AddDev = 2, HobOnlyNoCacheSetting = 3 } EFI_MEMORY_HOB_OPTION;
++typedef enum { SYS_MEM = 0, MEM_RES = 1, MMAP_IO = 2 } EFI_RESOURCE_TYPE;
++typedef uint32_t EFI_RESOURCE_ATTRIBUTE_TYPE;
++typedef enum { Reserv = 0, BsData = 4, RtData = 6, Conv = 7, MmIO = 11 } EFI_MEMORY_TYPE;
++typedef uint32_t ARM_MEMORY_REGION_ATTRIBUTES;
++#define SYS_MEM_CAP 1U
++#define UNCACHEABLE 2U
++#define INITIALIZED 4U
++#define WRITE_BACK 1U
++#define WRITE_BACK_XN 2U
++#define WRITE_THROUGH_XN 3U
++#define UNCACHED_UNBUFFERED_XN 4U
++#define NS_DEVICE 5U
++typedef struct {
++  CHAR8 Name[MAX_MEMORY_REGION_NAME_LENGTH];
++  EFI_PHYSICAL_ADDRESS Address;
++  UINT64 Length;
++  EFI_MEMORY_HOB_OPTION HobOption;
++  EFI_RESOURCE_TYPE ResourceType;
++  EFI_RESOURCE_ATTRIBUTE_TYPE ResourceAttribute;
++  EFI_MEMORY_TYPE MemoryType;
++  ARM_MEMORY_REGION_ATTRIBUTES ArmAttributes;
++} EFI_MEMORY_REGION_DESCRIPTOR;
++VOID GetMemoryMap(OUT EFI_MEMORY_REGION_DESCRIPTOR **MemoryDescriptor, OUT UINT8 *MemoryDescriptorCount);
++''')
++    (inc / 'BaseLib.h').write_text(r'''
++#pragma once
++#include <string.h>
++#include <setjmp.h>
++extern jmp_buf probe_jmp;
++static inline void CpuDeadLoop(void) { longjmp(probe_jmp, 1); }
++static inline int AsciiStrCmp(const char *a, const char *b) { return strcmp(a, b); }
++static inline uint16_t ReadUnaligned16(const void *p) { uint16_t v; memcpy(&v, p, 2); return v; }
++static inline uint32_t ReadUnaligned32(const void *p) { uint32_t v; memcpy(&v, p, 4); return v; }
++static inline uint64_t ReadUnaligned64(const void *p) { uint64_t v; memcpy(&v, p, 8); return v; }
++''')
++    (inc / 'BaseMemoryLib.h').write_text(r'''
++#pragma once
++#include <string.h>
++static inline void *CopyMem(void *d, const void *s, size_t n) { return memcpy(d, s, n); }
++static inline int CompareMem(const void *a, const void *b, size_t n) { return memcmp(a, b, n); }
++''')
++    (inc / 'FdtLib.h').write_text(r'''
++#pragma once
++#include <stdint.h>
++#include <string.h>
++static inline uint32_t Fdt32ToCpu(uint32_t v) { return __builtin_bswap32(v); }
++static inline uint64_t Fdt64ToCpu(uint64_t v) { return __builtin_bswap64(v); }
++static inline uint32_t fdt_u32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return __builtin_bswap32(v); }
++static inline int32_t FdtCheckHeader(const void *fdt) {
++  const uint8_t *b = (const uint8_t *)fdt;
++  return (fdt && fdt_u32(b) == 0xD00DFEED && fdt_u32(b + 4) >= 40) ? 0 : -1;
++}
++static inline uint32_t FdtTotalSize(const void *fdt) { return fdt_u32((const uint8_t *)fdt + 4); }
++static inline int32_t FdtNextNode(const void *fdt, int32_t off, int32_t *depth) {
++  const uint8_t *b = (const uint8_t *)fdt;
++  uint32_t so = fdt_u32(b + 8), ss = fdt_u32(b + 36);
++  const uint8_t *st = b + so;
++  uint32_t pos = (uint32_t)off;
++  if (pos >= ss) return -1;
++  uint32_t tok = fdt_u32(st + pos);
++  if (tok == 1) {
++    pos += 4;
++    while (pos < ss && st[pos] != 0) pos++;
++    pos = (pos + 4) & ~3U;
++  }
++  while (pos + 4 <= ss) {
++    tok = fdt_u32(st + pos);
++    if (tok == 1) { if (depth) (*depth)++; return (int32_t)pos; }
++    if (tok == 2) { if (depth) (*depth)--; pos += 4; continue; }
++    if (tok == 3) { uint32_t len = fdt_u32(st + pos + 4); pos += 12 + ((len + 3) & ~3U); continue; }
++    if (tok == 4) { pos += 4; continue; }
++    break;
++  }
++  return -1;
++}
++static inline int32_t FdtFirstSubnode(const void *fdt, int32_t off) {
++  int32_t d = 0;
++  int32_t n = FdtNextNode(fdt, off, &d);
++  return (n >= 0 && d == 1) ? n : -1;
++}
++static inline int32_t FdtNextSubnode(const void *fdt, int32_t off) {
++  int32_t d = 1;
++  int32_t n = off;
++  while ((n = FdtNextNode(fdt, n, &d)) >= 0) {
++    if (d == 1) return n;
++    if (d < 1) return -1;
++  }
++  return -1;
++}
++static inline const char *FdtGetName(const void *fdt, int32_t off) {
++  const uint8_t *b = (const uint8_t *)fdt;
++  return (const char *)(b + fdt_u32(b + 8) + off + 4);
++}
++static inline int32_t FdtPathOffset(const void *fdt, const char *path) {
++  if (strcmp(path, "/") == 0) return 0;
++  if (path[0] != '/') return -1;
++  int32_t cur = 0;
++  const char *p = path + 1;
++  while (*p) {
++    const char *slash = strchr(p, '/');
++    size_t len = slash ? (size_t)(slash - p) : strlen(p);
++    int32_t sub = FdtFirstSubnode(fdt, cur);
++    int32_t found = -1;
++    while (sub >= 0) {
++      const char *nm = FdtGetName(fdt, sub);
++      if (strlen(nm) == len && memcmp(nm, p, len) == 0) { found = sub; break; }
++      sub = FdtNextSubnode(fdt, sub);
++    }
++    if (found < 0) return -1;
++    cur = found;
++    p = slash ? slash + 1 : p + len;
++  }
++  return cur;
++}
++static inline const void *FdtGetProp(const void *fdt, int32_t off, const char *name, int32_t *len_out) {
++  const uint8_t *b = (const uint8_t *)fdt;
++  uint32_t so = fdt_u32(b + 8), stro = fdt_u32(b + 12), ss = fdt_u32(b + 36);
++  const uint8_t *st = b + so;
++  uint32_t pos = (uint32_t)off;
++  if (pos >= ss || fdt_u32(st + pos) != 1) return NULL;
++  pos += 4;
++  while (pos < ss && st[pos] != 0) pos++;
++  pos = (pos + 4) & ~3U;
++  while (pos + 4 <= ss) {
++    uint32_t tok = fdt_u32(st + pos);
++    if (tok == 4) { pos += 4; continue; }
++    if (tok != 3) break;
++    uint32_t len = fdt_u32(st + pos + 4);
++    uint32_t nameoff = fdt_u32(st + pos + 8);
++    const char *pn = (const char *)(b + stro + nameoff);
++    if (strcmp(pn, name) == 0) {
++      if (len_out) *len_out = (int32_t)len;
++      return st + pos + 12;
++    }
++    pos += 12 + ((len + 3) & ~3U);
++  }
++  if (len_out) *len_out = -1;
++  return NULL;
++}
++''')
++    (work / 'ShengMemoryMap.h').write_text('void ShengPrepareMemoryMap(const void *Fdt);\n')
++    (inc / 'DebugLib.h').write_text(r'''
++#pragma once
++#define DEBUG_ERROR 1
++static inline void probe_debug(int level, const char *format, ...) { (void)level; (void)format; }
++#define DEBUG(args) do { probe_debug args; } while (0)
++''')
++    harness = work / 'harness.c'
++    harness.write_text(r'''
++#include <sys/mman.h>
++#include <stdint.h>
++#include <string.h>
++#include <setjmp.h>
++jmp_buf probe_jmp;
++#include "MemoryMapLib.c"
++int run_map(uint64_t fdt_addr, const void *fdt_bytes, size_t fdt_len,
++            const void *smem_bytes, size_t smem_len,
++            EFI_MEMORY_REGION_DESCRIPTOR *out_desc, uint8_t *out_count) {
++  size_t map_len = (fdt_len + 0xfffULL) & ~0xfffULL;
++  void *buf = NULL;
++  void *smem = mmap((void *)(uintptr_t)SHENG_SMEM_BASE, SHENG_SMEM_SIZE,
++                    PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
++  if (smem == MAP_FAILED) return -1;
++  if (smem_len > SHENG_SMEM_SIZE) { munmap(smem, SHENG_SMEM_SIZE); return -1; }
++  if (smem_len) memcpy(smem, smem_bytes, smem_len);
++  if (fdt_len) {
++    buf = mmap((void *)(uintptr_t)fdt_addr, map_len, PROT_READ | PROT_WRITE,
++               MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
++    if (buf == MAP_FAILED) { munmap(smem, SHENG_SMEM_SIZE); return -1; }
++    memcpy(buf, fdt_bytes, fdt_len);
++  }
++  int rc;
++  *out_count = 0;
++  if (setjmp(probe_jmp) != 0) {
++    rc = -2;  /* Production CpuDeadLoop() is intercepted, never removed. */
++  } else {
++    ShengPrepareMemoryMap(buf);
++    ShengRequirePreparedMemoryMap();
++    EFI_MEMORY_REGION_DESCRIPTOR *descs = NULL;
++    uint8_t cnt = 0;
++    GetMemoryMap(&descs, &cnt);
++    *out_count = cnt;
++    memcpy(out_desc, descs, cnt * sizeof(*out_desc));
++    rc = mPreparedCount ? 1 : 0;
++  }
++  if (fdt_len) munmap(buf, map_len);
++  munmap(smem, SHENG_SMEM_SIZE);
++  return rc;
++}
++
++int run_preinit_lookup(void) {
++  mPreparedCount = 0;
++  EFI_MEMORY_REGION_DESCRIPTOR *descs = NULL;
++  uint8_t count = 0;
++  // Framebuffer SerialPortWrite legitimately queries metadata before prepare.
++  GetMemoryMap(&descs, &count);
++  if (descs == NULL || count == 0) return -1;
++  if (setjmp(probe_jmp) != 0) return -2;
++  ShengRequirePreparedMemoryMap();
++  return 0;
++}
++''')
++    lib = work / 'mm.dylib'
++    subprocess.run([
++        os.environ.get('CC') or shutil.which('clang') or 'gcc', '-Wall', '-Wextra', '-Werror', '-fsanitize=undefined', '-fno-sanitize-recover=all',
++        *extra_cflags, '-shared', '-fPIC', '-I', str(work), '-I', str(MM_DIR), str(harness), '-o', str(lib)
++    ], check=True)
++    return ctypes.CDLL(str(lib))
++
++
++def run_map(lib, fdt=b'', smem=b''):
++    out = (Descriptor * 128)()
++    count = ctypes.c_uint8(0)
++    rc = lib.run_map(ctypes.c_uint64(0x82000000), fdt, len(fdt), smem, len(smem),
++                     out, ctypes.byref(count))
++    return rc, [out[i] for i in range(count.value)]
++
++
++def smem_table(entries, version=2):
++    """Minimal legacy SMEM TOC containing item 402, with real on-wire offsets."""
++    item = 0x4000
++    stride = 72 if version == 2 else 64
++    blob = bytearray(item + 24 + len(entries) * stride)
++    struct.pack_into('<III', blob, 0xD0 + 402 * 16, 1, item, len(blob) - item)
++    struct.pack_into('<III', blob, item, 0x9DA5E0A8, 0xAF9EC4E2, version)
++    struct.pack_into('<I', blob, item + 16, len(entries))
++    for index, (start, size, available) in enumerate(entries):
++        off = item + 24 + index * stride
++        struct.pack_into('<QQ', blob, off + 16, start, size)
++        struct.pack_into('<I', blob, off + 36, 0xE)
++        struct.pack_into('<I', blob, off + 44, 1)
++        if version == 2:
++            struct.pack_into('<Q', blob, off + 64, available)
++    return bytes(blob)
++
++
++def free_ranges(descs):
++    return [(d.Address, d.Address + d.Length) for d in descs
++            if d.MemoryType == CONV and d.ResourceType == SYS_MEM]
++
++
++def assert_unmapped(descs, base, end):
++    assert not any(b < end and e > base for b, e in free_ranges(descs)), (hex(base), hex(end))
++
++
++def main():
++    gib = 1 << 30
++    physical24 = [(0x80000000, 2 * gib), (0x880000000, gib), (0x8C0000000, 21 * gib)]
++    # The endpoint is test input supplied by a synthetic firmware table. Production
++    # code must never create this bank merely because the build was labelled 24GB.
++    high_top = physical24[-1][0] + physical24[-1][1]
++    reserved = [
++        ('hyp_region@80000000', [(0x80000000, 0x011D0000)], 'okay'),
++        ('cdsp_secure_heap@82800000', [(0x82800000, 0x04600000)], 'okay'),
++        ('splash_region@b8000000', [(0xB8000000, 0x02B00000)], 'okay'),
++        ('tz_region@d8000000', [(0xD8000000, 0x0B940000)], 'okay'),
++        ('probe_high_reservation', [(0xD10000000, 4 << 20)], 'okay'),
++    ]
++    make_fdt = lambda banks=physical24, ddr=24: build_fdt(
++        banks, reserved, [(0xD20000000, 2 << 20)], 0, 0, ddr_size=ddr)
++    physical16 = physical24[:2] + [(0x8C0000000, 13 * gib)]
++    physical8 = physical24[:2] + [(0x8C0000000, 5 * gib)]
++    smem24 = smem_table([(b, s, s) for b, s in physical24])
++    checks = 0
++    with tempfile.TemporaryDirectory() as td:
++        td = Path(td)
++        probe = compile_host(td / 'probe', ['-DSHENG_24GB_CONSERVATIVE_PROBE=1'])
++        smem_probe = compile_host(td / 'smem_probe', ['-DSHENG_24GB_CONSERVATIVE_PROBE=1',
++                                                     '-DSHENG_24GB_ALLOW_SMEM_FALLBACK=1'])
++        normal = compile_host(td / 'normal')
++        twelve = compile_host(td / 'twelve', ['-DSHENG_12GB_MEMORY_MAP=1'])
++
++        def accept(fdt=b'', smem=b'', library=probe):
++            nonlocal checks
++            rc, descs = run_map(library, fdt, smem)
++            assert rc == 1, f'valid dynamic input rejected: rc={rc}'
++            assert 0 < len(descs) < 128
++            assert_unmapped(descs, 0x880000000, 0x8C0000000)
++            assert_unmapped(descs, 0xA8000000, 0xBAB00000)
++            assert_unmapped(descs, 0xF3800000, 0x100000000)
++            assert all(e <= high_top for b, e in free_ranges(descs))
++            assert max(e for b, e in free_ranges(descs)) == high_top
++            for i, (b, e) in enumerate(sorted(free_ranges(descs))):
++                assert b % 4096 == 0 and e % 4096 == 0 and b < e
++                if i:
++                    assert previous_end <= b, 'overlapping output descriptors'
++                previous_end = e
++            checks += 1
++            return descs
++
++        def reject(fdt=b'', smem=b'', library=probe):
++            nonlocal checks
++            rc, descs = run_map(library, fdt, smem)
++            assert rc == -2 and not descs, f'expected fail-closed halt, got rc={rc}'
++            checks += 1
++
++        descs = accept(make_fdt())
++        assert_unmapped(descs, 0xD10000000, 0xD10400000)
++        assert_unmapped(descs, 0xD20000000, 0xD20200000)
++        assert_unmapped(descs, 0x8B5B00000, 0x8B5D00000)  # arbitrary unknown hole inside quarantined bank
++
++        # Firmware reg may omit a hole; require ddr_size and bank sum together.
++        accept(make_fdt([physical24[0], (0x880000000, 0x3B500000), physical24[2]]))
++        reject(make_fdt().replace(b'ddr_size\0', b'ddr_xxxx\0'))
++        reject(make_fdt(ddr=16))
++        reject(make_fdt(physical8))
++        reject(make_fdt(physical24 + [(0x880000000, 0x200000)]))
++        reject(make_fdt(physical24[:2] + [(0x8C0000000, 22 * gib)]))
++        reject(make_fdt()[:8] + b'\0' * 32)  # malformed/truncated FDT, no usable SMEM
++        reject()
++
++        reject(smem=smem24)  # Default first probe cannot discard FDT input protections.
++        reject(make_fdt().replace(b'ddr_size\0', b'ddr_xxxx\0'), smem24)
++        accept(smem=smem24, library=smem_probe)
++        accept(smem=smem_table([(b, s, s) for b, s in physical24], version=1), library=smem_probe)
++        accept(b'\0' * 40, smem24, library=smem_probe)  # explicitly enabled, separately audited fallback
++        reject(smem=smem_table([(b, s, s) for b, s in physical16]), library=smem_probe)
++        reject(smem=smem_table([(0x80000000, 2*gib, 2*gib),
++                               (0x80000000, 2*gib, 2*gib),
++                               (0x8C0000000, 20*gib, 20*gib)]), library=smem_probe)
++        reject(smem=smem_table([(0x80000000, 2*gib, 3*gib)] +
++                               [(b, s, s) for b, s in physical24[1:]]), library=smem_probe)
++        reject(smem=smem_table([(b, s, s) for b, s in physical24], version=9), library=smem_probe)
++
++        # Existing default builds still use their original static fallback.
++        for library, expected_top in [(normal, 0xA00000000), (twelve, 0xB00000000)]:
++            rc, descs = run_map(library)
++            assert rc == 0 and max(e for b, e in free_ranges(descs)) == expected_top
++            checks += 1
++        for n, banks in [(8, physical8), (16, physical16), (24, physical24)]:
++            rc, descs = run_map(normal, make_fdt(banks, n))
++            assert rc == 1 and max(e for b, e in free_ranges(descs)) == banks[-1][0] + banks[-1][1]
++            checks += 1
++        assert probe.run_preinit_lookup() == -2, 'metadata lookup must not bypass allocation gate'
++        assert normal.run_preinit_lookup() == 0, 'normal early framebuffer lookup must remain available'
++        checks += 2
++
++    print(f'PASS: {checks} memory-policy cases (host C + UBSan); hardware validation pending')
++
++
++if __name__ == '__main__':
++    main()
+diff --git a/tests/test_probe_boot_policy.py b/tests/test_probe_boot_policy.py
+new file mode 100644
+index 0000000..12d186c
+--- /dev/null
++++ b/tests/test_probe_boot_policy.py
+@@ -0,0 +1,215 @@
++#!/usr/bin/env python3
++"""Exercise the actual boot menu on a host; no firmware or disk is started.
++
++Hardware protocols are stubs. The tested function is extracted unchanged from
++ShengAutoBoot.c, with the real portable menu renderer header. This does not
++replace a complete AARCH64 UEFI build or hardware boot validation.
++"""
++from pathlib import Path
++import os
++import re
++import shutil
++import subprocess
++import tempfile
++
++ROOT = Path(__file__).resolve().parents[1]
++SOURCE = (ROOT / "Include/ShengAutoBoot.c").read_text()
++start = SOURCE.index("STATIC UINT32\nShengShowDynamicBootMenu (")
++end = SOURCE.index("STATIC UINTN\nShengCountProtocol (", start)
++menu = SOURCE[start:end]
++blocked = re.search(r"^#define SHENG_MENU_SELECTION_BLOCKED\s+.*$", SOURCE, re.M).group(0)
++
++STUBS = r'''
++#include <assert.h>
++#include <setjmp.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <wchar.h>
++#include "SharkyBootMenu.h"
++#define STATIC static
++#define IN
++#define OUT
++#define CONST const
++#define TRUE 1
++#define FALSE 0
++#define EFI_ERROR(s) ((s) != 0)
++#define SCAN_UP 1
++#define SCAN_DOWN 2
++#define CHAR_CARRIAGE_RETURN L'\r'
++#define ZeroMem(p,n) memset((p), 0, (n))
++#define AllocatePool(n) malloc(n)
++#define FreePool(p) free(p)
++typedef void VOID;
++typedef char CHAR8;
++typedef wchar_t CHAR16;
++typedef uintptr_t UINTN;
++typedef uint32_t UINT32;
++typedef int BOOLEAN;
++typedef int EFI_STATUS;
++typedef struct { unsigned ScanCode; CHAR16 UnicodeChar; } EFI_INPUT_KEY;
++typedef struct TEXT_IN {
++  EFI_STATUS (*ReadKeyStroke)(struct TEXT_IN *, EFI_INPUT_KEY *);
++} EFI_SIMPLE_TEXT_INPUT_PROTOCOL;
++typedef struct TEXT_OUT {
++  void (*EnableCursor)(struct TEXT_OUT *, BOOLEAN);
++  void (*ClearScreen)(struct TEXT_OUT *);
++  void (*OutputString)(struct TEXT_OUT *, const CHAR16 *);
++} TEXT_OUT;
++typedef struct {
++  EFI_SIMPLE_TEXT_INPUT_PROTOCOL *ConIn;
++  TEXT_OUT *ConOut;
++} SYSTEM_TABLE;
++typedef struct {
++  EFI_STATUS (*LocateProtocol)(void *, void *, void **);
++  void (*Stall)(UINTN);
++} BOOT_SERVICES;
++enum { PixelBlueGreenRedReserved8BitPerColor, PixelRedGreenBlueReserved8BitPerColor, PixelBitMask };
++typedef struct {
++  UINT32 HorizontalResolution, VerticalResolution, PixelsPerScanLine, PixelFormat;
++  struct { UINT32 RedMask, GreenMask, BlueMask; } PixelInformation;
++} MODE_INFO;
++typedef struct { MODE_INFO *Info; UINTN FrameBufferBase, FrameBufferSize; } MODE;
++typedef struct { MODE *Mode; void *Blt; } EFI_GRAPHICS_OUTPUT_PROTOCOL;
++typedef struct { CHAR8 Label[SHARKY_MENU_LABEL_MAX]; } SHARKY_MENU_ITEM;
++static int gEfiSimpleTextInProtocolGuid;
++static jmp_buf waiting;
++static unsigned polls, stalls, key_mode;
++static BOOLEAN alternate_input;
++static EFI_STATUS ReadKey(EFI_SIMPLE_TEXT_INPUT_PROTOCOL *in, EFI_INPUT_KEY *key) {
++  (void)in; (void)key; return 1;
++}
++static EFI_SIMPLE_TEXT_INPUT_PROTOCOL text_in = { ReadKey };
++static void Cursor(TEXT_OUT *out, BOOLEAN value) { (void)out; (void)value; }
++static void Clear(TEXT_OUT *out) { (void)out; }
++static void Output(TEXT_OUT *out, const CHAR16 *text) { (void)out; (void)text; }
++static TEXT_OUT text_out = { Cursor, Clear, Output };
++static SYSTEM_TABLE system_table = { &text_in, &text_out };
++static SYSTEM_TABLE *gST = &system_table;
++static EFI_STATUS Locate(void *guid, void *reg, void **out) {
++  (void)guid; (void)reg;
++  if (alternate_input) { *out = &text_in; return 0; }
++  return 1;
++}
++static void Stall(UINTN us) {
++  (void)us;
++  if (++stalls > 220) { longjmp(waiting, 1); }
++}
++static BOOT_SERVICES boot_services = { Locate, Stall };
++static BOOT_SERVICES *gBS = &boot_services;
++static EFI_GRAPHICS_OUTPUT_PROTOCOL *ShengLocateGop(void) { return NULL; }
++static void ShengClearScreenToBlack(EFI_GRAPHICS_OUTPUT_PROTOCOL *gop) { (void)gop; }
++static BOOLEAN ShengPollKey(EFI_INPUT_KEY *key) {
++  ++polls;
++  /* First poll drains old keys. Subsequent polls represent deliberate input. */
++  if (key_mode && polls == 2) { key->ScanCode = SCAN_DOWN; key->UnicodeChar = 0; return TRUE; }
++  if (key_mode && polls == 3) { key->ScanCode = 0; key->UnicodeChar = CHAR_CARRIAGE_RETURN; return TRUE; }
++  return FALSE;
++}
++static void ShengPresentMenu(EFI_GRAPHICS_OUTPUT_PROTOCOL *gop, const SHARKY_FB *fb,
++                             BOOLEAN blt, const SHARKY_RECT *rect) {
++  (void)gop; (void)fb; (void)blt; (void)rect;
++}
++static void Print(const CHAR16 *fmt, ...) { (void)fmt; }
++'''
++
++CASES = r'''
++static const SHARKY_MENU_ITEM items[] = { { "Windows PE" }, { "HyperOS" } };
++static void Reset(void) {
++  (void)gEfiSimpleTextInProtocolGuid;
++  polls = stalls = key_mode = 0;
++  alternate_input = FALSE;
++  system_table.ConIn = &text_in;
++  system_table.ConOut = &text_out;
++}
++int main(void) {
++#ifdef SHENG_24GB_CONSERVATIVE_PROBE
++  Reset();
++  if (setjmp(waiting) == 0) {
++    (void)ShengShowDynamicBootMenu(items, 2, 0, 5, TRUE);
++    assert(!"probe unexpectedly auto-started unattended WinPE");
++  }
++  assert(stalls > 220); /* More than twice the requested 5-second timeout. */
++  Reset();
++  if (setjmp(waiting) == 0) {
++    (void)ShengShowDynamicBootMenu(items, 2, 0, 5, FALSE);
++    assert(!"probe unexpectedly auto-started after config timeout");
++  }
++  Reset(); system_table.ConIn = NULL;
++  assert(ShengShowDynamicBootMenu(items, 2, 0, 5, TRUE) == SHENG_MENU_SELECTION_BLOCKED);
++  Reset(); system_table.ConOut = NULL;
++  assert(ShengShowDynamicBootMenu(items, 2, 0, 5, TRUE) == SHENG_MENU_SELECTION_BLOCKED);
++  Reset();
++  assert(ShengShowDynamicBootMenu(items, 0, 0, 5, TRUE) == SHENG_MENU_SELECTION_BLOCKED);
++  Reset(); key_mode = 1;
++  assert(ShengShowDynamicBootMenu(items, 2, 0, 5, TRUE) == 1);
++  Reset(); system_table.ConIn = NULL; alternate_input = TRUE; key_mode = 1;
++  assert(ShengShowDynamicBootMenu(items, 2, 0, 5, TRUE) == 1);
++  puts("PASS probe: no fast-path/countdown; missing input/display blocked; explicit selection works");
++#else
++  Reset();
++  assert(ShengShowDynamicBootMenu(items, 2, 1, 5, TRUE) == 1);
++  assert(stalls == 0);
++  Reset();
++  assert(ShengShowDynamicBootMenu(items, 2, 1, 5, FALSE) == 1);
++  assert(stalls == 100);
++  Reset(); key_mode = 1;
++  assert(ShengShowDynamicBootMenu(items, 2, 0, 5, FALSE) == 1);
++  puts("PASS daily: original fast-path/countdown/manual selection preserved");
++#endif
++  return 0;
++}
++'''
++
++
++def main():
++    cc = os.environ.get("CC") or shutil.which("clang") or shutil.which("cc")
++    if not cc:
++        raise SystemExit("C compiler required")
++    with tempfile.TemporaryDirectory(prefix="sheng-menu-policy-") as tmp:
++        source = Path(tmp) / "menu.c"
++        source.write_text(STUBS + "\n" + blocked + "\n" + menu + "\n" + CASES)
++        for probe in (False, True):
++            exe = Path(tmp) / ("probe" if probe else "daily")
++            cmd = [cc, "-std=c11", "-O1", "-Wall", "-Wextra", "-Werror", "-I", str(ROOT / "Include")]
++            if probe:
++                cmd.append("-DSHENG_24GB_CONSERVATIVE_PROBE=1")
++            subprocess.run(cmd + [str(source), "-o", str(exe)], check=True)
++            subprocess.run([str(exe)], check=True, timeout=10)
++        # Use the actual include order. Upstream CI injects FASTBOOT_TEST into
++        # ShengBootGuard.h, so a guard before that include would be ineffective.
++        guard = SOURCE[:SOURCE.index("/* 4-arg ARM SMCCC")]
++        headers = Path(tmp) / "stub_headers"
++        for name in re.findall(r'^#include [<"]([^>"]+)[>"]', guard, re.M):
++            header = headers / name
++            header.parent.mkdir(parents=True, exist_ok=True)
++            header.write_text("")
++        for header_defined in (False, True):
++            (headers / "ShengBootGuard.h").write_text(
++                "#define SHENG_FASTBOOT_TEST_BUILD 1\n" if header_defined else ""
++            )
++            cmd = [cc, "-x", "c", "-E", "-I", str(headers), "-DSHENG_24GB_CONSERVATIVE_PROBE=1"]
++            if not header_defined:
++                cmd.append("-DSHENG_FASTBOOT_TEST_BUILD=1")
++            conflict = subprocess.run(cmd + ["-"], input=guard, text=True, capture_output=True)
++            assert conflict.returncode != 0 and "BCB/watchdog" in conflict.stderr
++        normal = subprocess.run(
++            [cc, "-x", "c", "-E", "-I", str(headers), "-"],
++            input=guard, text=True, capture_output=True,
++        )
++        assert normal.returncode == 0, normal.stderr
++        print("PASS incompatible probe + fastboot-test rejected for CLI and header definitions")
++    # Verify the blocked menu is checked before indexing and never returned to BDS.
++    caller = SOURCE[SOURCE.index("ShengTryBootFromAllFs (VOID)"):]
++    selection = caller.index("ChosenIdx = ShengShowDynamicBootMenu")
++    check = caller.index("ChosenIdx == SHENG_MENU_SELECTION_BLOCKED", selection)
++    block = caller.index("ShengProbeBlockAutoBoot (", check)
++    index = caller.index("SHARKY_MENU_ITEM *Chosen = &Items[ChosenIdx]", selection)
++    assert selection < check < block < index
++    assert 'ShengProbeBlockAutoBoot ("selected EFI loader failed or returned")' in caller
++    print("PASS blocked/returned loader cannot fall through to generic BDS")
++
++
++if __name__ == "__main__":
++    main()

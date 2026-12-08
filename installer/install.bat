@@ -10,6 +10,8 @@ set "RELEASE_DIR="
 set "WORK_DIR_OVERRIDE="
 if defined WORK_DIR set "WORK_DIR_OVERRIDE=%WORK_DIR%"
 set "UEFI_IMG_OVERRIDE="
+set "UEFI_IMG_EXPLICIT=0"
+set "UEFI_FD_OVERRIDE="
 if defined UEFI_IMG set "UEFI_IMG_OVERRIDE=%UEFI_IMG%"
 
 REM Official Microsoft static CDN for Windows 11 ARM64 (en-US, multi-edition, 6.80 GiB)
@@ -117,6 +119,13 @@ if /i "%~1"=="--index" (
 )
 if /i "%~1"=="--uefi" (
     set "UEFI_IMG_OVERRIDE=%~2"
+    set "UEFI_IMG_EXPLICIT=1"
+    shift
+    shift
+    goto :parse_args
+)
+if /i "%~1"=="--uefi-fd" (
+    set "UEFI_FD_OVERRIDE=%~2"
     shift
     shift
     goto :parse_args
@@ -157,7 +166,7 @@ echo   --release-dir ^<dir^>       Path to extracted SharkyWoA-sheng folder
 echo   --action install^|update-drivers
 echo                             Action: fresh install or update all drivers + UEFI ^(default: interactive prompt^)
 echo   --update-drivers          Shorthand for --action update-drivers ^(update all drivers + UEFI^)
-echo   --ram 8^|12                Tablet RAM variant: 8GB or 12GB ^(selects UEFI memory map, default: interactive prompt^)
+echo   --ram 8^|12^|24             8/12GB release variants; 24GB is experimental and requires explicit --uefi
 echo   --mode dual^|single        Layout mode ^(default: interactive prompt^)
 echo   --win-gb ^<GB^>             Windows partition size in GB for dual-boot fresh install ^(min 32, default 64^)
 echo   --repartition yes^|no      Resize userdata in dual-boot fresh install ^(default: yes^)
@@ -168,6 +177,7 @@ echo   --iso ^<path\to\win11.iso^> Path to local Windows 11 ARM64 ISO
 echo   --download-iso            Auto-download official en-US Windows 11 ARM64 ISO from Microsoft CDN
 echo   --index ^<N^>               WIM/ESD edition index for fresh install ^(default: auto-detect Pro / IoT Enterprise LTSC^)
 echo   --uefi ^<path\to\uefi.img^> Override UEFI image ^(default: dist\UEFI-sheng.img or dist\UEFI-sheng-12gb.img^)
+echo   --uefi-fd ^<path\to\uefi.fd^> Matching custom FD; required with a custom --uefi for dualboot/auto
 echo   --flash-uefi dualboot^|auto^|legacy-slot^|no  dualboot=single-slot multi-OS ^(alias: yes^), auto=in-place update, legacy-slot=2-slot, no=temp boot
 echo   --non-interactive         Do not prompt or pause ^(use CLI flags / defaults^)
 echo   --dry-run                 Generate payload and winstage.img only; do not touch tablet
@@ -178,6 +188,9 @@ call :maybe_pause
 exit /b 1
 
 :args_done
+REM Validate custom firmware before tool discovery, elevation, or ISO download.
+call :validate_custom_uefi
+if errorlevel 1 goto :fail
 echo ========================================================================
 echo   WinSheng One-Click Windows 11 26H2 ARM64 Installer ^(Xiaomi Pad 6S Pro^)
 echo   Windows Host Edition ^(Synced with install.sh^)
@@ -313,7 +326,8 @@ if "%NON_INTERACTIVE%"=="0" (
         echo Select tablet RAM variant ^(UEFI Memory Map^):
         echo   1^) 8GB RAM  ^(UEFI-sheng.img^)
         echo   2^) 12GB RAM ^(UEFI-sheng-12gb.img^)
-        echo   Note: 16GB RAM variant is NOT supported yet.
+        echo   Experimental 24GB: use --ram 24 --uefi ^<custom.img^> on the command line.
+        echo   Note: 16GB RAM variant is NOT bundled.
         set "RAM_CHOICE="
         set /p "RAM_CHOICE=Enter choice [1/2] (default 1): "
         call :resolve_ram_choice
@@ -324,8 +338,8 @@ if "%NON_INTERACTIVE%"=="0" (
     )
 )
 if not defined RAM_GB set "RAM_GB=8"
-if not "%RAM_GB%"=="8" if not "%RAM_GB%"=="12" (
-    echo [ERROR] Invalid --ram "%RAM_GB%". Expected "8" or "12" ^(16GB is not supported yet^).
+if not "%RAM_GB%"=="8" if not "%RAM_GB%"=="12" if not "%RAM_GB%"=="24" (
+    echo [ERROR] Invalid --ram "%RAM_GB%". Expected 8, 12, or experimental 24.
     call :maybe_pause
     exit /b 1
 )
@@ -341,10 +355,14 @@ if defined UEFI_IMG_OVERRIDE (
 )
 for %%F in ("%UEFI_IMG%") do set "UEFI_BASENAME=%%~nxF"
 set "DUALBOOT_SHIM=%REPO_ROOT%\dist\BootShim.Dualboot.bin"
-if "%RAM_GB%"=="12" (
-    set "UEFI_FD=%REPO_ROOT%\dist\SILICIUM_UEFI_12GB.fd"
-) else (
-    set "UEFI_FD=%REPO_ROOT%\dist\SILICIUM_UEFI.fd"
+set "UEFI_FD="
+if defined UEFI_FD_OVERRIDE set "UEFI_FD=%UEFI_FD_OVERRIDE%"
+if not defined UEFI_IMG_OVERRIDE if not defined UEFI_FD_OVERRIDE (
+    if "%RAM_GB%"=="12" (
+        set "UEFI_FD=%REPO_ROOT%\dist\SILICIUM_UEFI_12GB.fd"
+    ) else (
+        set "UEFI_FD=%REPO_ROOT%\dist\SILICIUM_UEFI.fd"
+    )
 )
 
 if "%NON_INTERACTIVE%"=="0" (
@@ -480,8 +498,14 @@ if /i "%FLASH_UEFI%"=="auto" set "FLASH_UEFI=auto"
 if /i "%FLASH_UEFI%"=="dualboot" set "FLASH_UEFI=dualboot"
 if /i "%FLASH_UEFI%"=="legacy-slot" set "FLASH_UEFI=legacy-slot"
 if /i "%FLASH_UEFI%"=="no" set "FLASH_UEFI=no"
+REM Recheck after interactive selection, before any ISO download.
+call :validate_custom_uefi
+if errorlevel 1 goto :fail
 if "%ACTION%"=="install" if "%FLASH_UEFI%"=="auto" set "FLASH_UEFI=no"
-if "%FLASH_UEFI%"=="dualboot" (
+set "REQUIRE_DUALBOOT_FILES=0"
+if "%FLASH_UEFI%"=="dualboot" set "REQUIRE_DUALBOOT_FILES=1"
+if "%FLASH_UEFI%"=="auto" if defined UEFI_IMG_OVERRIDE set "REQUIRE_DUALBOOT_FILES=1"
+if "%REQUIRE_DUALBOOT_FILES%"=="1" (
     if not exist "%DUALBOOT_SHIM%" (
         echo [ERROR] Single-slot Dualboot requires "%DUALBOOT_SHIM%"!
         call :maybe_pause
@@ -578,7 +602,10 @@ if "%ACTION%"=="update-drivers" (
 ) else (
     echo   Action      : %ACTION%
 )
-if defined UEFI_IMG_OVERRIDE echo   RAM / UEFI  : custom ^("%UEFI_BASENAME%"^)
+if defined UEFI_IMG_OVERRIDE echo   RAM / UEFI  : %RAM_GB%GB custom ^("%UEFI_BASENAME%"^)
+if "%RAM_GB%"=="24" echo   24GB Status : Experimental custom firmware; validate the device memory map before flashing.
+if "%FLASH_UEFI%"=="dualboot" echo   UEFI FD     : "%UEFI_FD%"
+if "%FLASH_UEFI%"=="auto" echo   UEFI FD     : "%UEFI_FD%"
 if not defined UEFI_IMG_OVERRIDE echo   RAM / UEFI  : %RAM_GB%GB ^("%UEFI_BASENAME%"^)
 if "%FLASH_UEFI%"=="dualboot" (
     echo   UEFI Flash  : Single-slot Multi-OS Sharky Boot Menu ^(in-place patch of active HyperOS boot slot inside WinPE^)
@@ -844,6 +871,46 @@ exit /b %ERRORLEVEL%
 
 :maybe_pause
 if "%NON_INTERACTIVE%"=="0" pause
+exit /b 0
+
+:validate_custom_uefi
+if defined RAM_GB if not "%RAM_GB%"=="8" if not "%RAM_GB%"=="12" if not "%RAM_GB%"=="24" (
+    echo [ERROR] Invalid --ram "%RAM_GB%". Expected 8, 12, or experimental 24.
+    exit /b 1
+)
+if "%RAM_GB%"=="24" if not "%UEFI_IMG_EXPLICIT%"=="1" (
+    echo [ERROR] Experimental --ram 24 requires explicit --uefi ^<custom.img^>; no 24GB image is bundled.
+    exit /b 1
+)
+if "%RAM_GB%"=="24" if not defined UEFI_IMG_OVERRIDE (
+    echo [ERROR] Experimental --ram 24 requires a non-empty --uefi ^<custom.img^> path.
+    exit /b 1
+)
+if defined UEFI_IMG_OVERRIDE if not exist "%UEFI_IMG_OVERRIDE%" (
+    echo [ERROR] Custom UEFI image not found: "%UEFI_IMG_OVERRIDE%"
+    exit /b 1
+)
+if defined UEFI_FD_OVERRIDE if not defined UEFI_IMG_OVERRIDE (
+    echo [ERROR] --uefi-fd requires a matching custom --uefi image.
+    exit /b 1
+)
+if defined UEFI_FD_OVERRIDE if not exist "%UEFI_FD_OVERRIDE%" (
+    echo [ERROR] Custom UEFI FD not found: "%UEFI_FD_OVERRIDE%"
+    exit /b 1
+)
+set "CUSTOM_UEFI_MODE=%FLASH_UEFI%"
+if not defined CUSTOM_UEFI_MODE if /i "%ACTION%"=="update-drivers" set "CUSTOM_UEFI_MODE=auto"
+if /i "%CUSTOM_UEFI_MODE%"=="yes" set "CUSTOM_UEFI_MODE=dualboot"
+if /i "%CUSTOM_UEFI_MODE%"=="dualboot" goto :validate_custom_fd
+if /i "%CUSTOM_UEFI_MODE%"=="auto" goto :validate_custom_fd
+exit /b 0
+
+:validate_custom_fd
+if defined UEFI_IMG_OVERRIDE if not defined UEFI_FD_OVERRIDE (
+    echo [ERROR] Custom UEFI in "%CUSTOM_UEFI_MODE%" mode requires --uefi-fd from the same build.
+    echo         Use --flash-uefi no for temporary boot with only the IMG.
+    exit /b 1
+)
 exit /b 0
 
 :find_python

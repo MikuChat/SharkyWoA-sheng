@@ -1,5 +1,15 @@
 # SharkyWoA-sheng — Windows 11 26H2 ARM64 for Xiaomi Pad 6S Pro 12.4 (`sheng`, SM8550)
 
+## This fork: experimental 24GB sheng preparation
+
+See [24GB RAM / 128GB storage investigation and installation plan](docs/sheng-24gb-128gb.md).
+This branch prepares device evidence collection, explicit custom IMG/FD selection,
+and a conservative UEFI source experiment. **24GB hardware validation is pending.**
+The upstream installer rewrites a template GPT and does not shrink the Android
+filesystem; read the device-specific plan before using it on an existing layout.
+
+The upstream project description follows.
+
 Modular open-source UEFI (**Sharky Boot Menu**), ACPI, signed ARM64 kernel drivers, native GPU/Video UMDs, and a **one-click Dual-Boot / Single-Boot Windows 11 26H2 ARM64 installer** (`.sh` for macOS/Linux) for the Xiaomi Pad 6S Pro 12.4 (`sheng`, Qualcomm SM8550 / Adreno 740).
 
 > **Only prerequisite:** bring your own **Windows 11 26H2 ARM64 ISO**.
