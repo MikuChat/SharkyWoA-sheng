@@ -1,15 +1,15 @@
 # sheng 24GB RAM / 128GB storage: installation audit and adaptation plan
 
-审计日期：2026-12-08（北京时间）。本分支用于小米平板 6S Pro 12.4（sheng，SM8550）的 **24GB 改装内存、128GB 存储**。当前是源代码准备与主机验证阶段；没有本机内存图，也没有24GB实机启动和压力测试结果。
+初次审计于 2026-12-08 完成，上游版本于 2026-12-09 同步（北京时间）。本分支用于小米平板 6S Pro 12.4（sheng，SM8550）的 **24GB 改装内存、128GB 存储**。本机内存图、24GB 实机启动和压力测试仍待验证。
 
 ## 1. 固定基线与当前结论
 
 | 项目 | 基线 |
 | --- | --- |
-| 集成仓库 | `SharkyWoA/SharkyWoA-sheng`，`58ad5c645e563dd8eab35db3f2d737cad8092797` |
+| 集成仓库 | `SharkyWoA/SharkyWoA-sheng`，`5449fa96cce8dea1203a8c8de34d9e56190b8314` |
 | 用户 fork | `MikuChat/SharkyWoA-sheng` |
-| 上游安装包 | v1.5.0，2026-12-08 22:17 北京时间 |
-| UEFI 子模块 | `SharkyWoA/UEFI-sheng`，`af63beba7c1d3f5c0b5f51cdc21653ce52011d13` |
+| 上游安装包 | v1.5.3，2026-12-09 04:54 北京时间 |
+| UEFI 子模块 | `SharkyWoA/UEFI-sheng`，`085ece56481153e77a8d3d12c962f190005a3061` |
 | 官方包中的 RAM 配置 | 8GB / 12GB；没有已发布的24GB专用镜像 |
 | 当前24GB实机证据 | 尚未取得：Android FDT、非隐藏的 iomem、实际 GPT、Windows 压测 |
 
@@ -29,7 +29,7 @@ v1.5.0增加单槽多系统菜单，将BootShim与UEFI FD追加到原厂HyperOS 
 
 ### 准备
 
-1. 从[官方v1.5.0发布页](https://github.com/SharkyWoA/SharkyWoA-sheng/releases/tag/v1.5.0)下载安装包并解压。包内包含驱动、固件和工具，不含Windows ISO。
+1. 下载并解压官方安装包 `SharkyWoA-sheng-installer-v1.5.3.zip`。包内提供 8GB/12GB 版固件、驱动和工具。Windows ISO 需另行准备。改装机的 `--ram 24` 入口位于本分支的安装脚本，等定制固件验证后，再通过 `--release-dir` 指向解压的官方安装包以使用配套资产。[v1.5.3 发布页](https://github.com/SharkyWoA/SharkyWoA-sheng/releases/tag/v1.5.3)
 2. 另备Windows 11 **ARM64** ISO。x64 ISO不能替代ARM64系统镜像。
 3. Windows电脑使用Python 3.9+和Android Platform Tools；7-Zip和wimlib可用于ISO/WIM处理，否则安装器使用Mount-DiskImage和DISM。macOS/Linux使用Python、fastboot、wimlib、dosfstools、mtools。
 4. 保存本机数据、当前boot镜像和GPT备份；确定设备 `product=sheng`、bootloader已解锁、当前槽位及恢复路径。
@@ -204,6 +204,11 @@ FDT里的保留区、硬件不能访问的洞、Linux自己的CMA/vmemmap分配�
 已完成的是源代码修改和主机测试。尚未完成完整AARCH64固件交叉编译、24GB实机启动、完整内存压力测试和本机128GB分区方案。检查记录见[checkpoint](24gb-checkpoint.md)。
 
 ## 9. 源码与证据
+
+- [当前 v1.5.3 发布记录](https://github.com/SharkyWoA/SharkyWoA-sheng/releases/tag/v1.5.3)
+- [当前 UEFI 基线](https://github.com/SharkyWoA/UEFI-sheng/tree/085ece56481153e77a8d3d12c962f190005a3061)
+
+以下源码链接保留初次审计时的提交版本。
 
 - [主仓README，固定基线](https://github.com/SharkyWoA/SharkyWoA-sheng/blob/58ad5c645e563dd8eab35db3f2d737cad8092797/README.md)
 - [v1.5.0发布记录](https://github.com/SharkyWoA/SharkyWoA-sheng/releases/tag/v1.5.0)

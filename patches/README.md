@@ -5,7 +5,7 @@ This patch is source preparation for a modified sheng, not a validated 24GB firm
 ## Baseline
 
 - Upstream: `https://github.com/SharkyWoA/UEFI-sheng`
-- Exact commit: `af63beba7c1d3f5c0b5f51cdc21653ce52011d13`
+- Exact commit: `085ece56481153e77a8d3d12c962f190005a3061` (SharkyWoA-sheng v1.5.3)
 - Patch: `0001-sheng-24gb-conservative-probe.patch`
 - Patch SHA-256: `a9cb73019d66739e6930885aebe8c6caa27a2c23363153d5021b81e901e5d641`
 

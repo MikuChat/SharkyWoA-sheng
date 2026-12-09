@@ -5,9 +5,9 @@
 `source_preparation_complete / full_firmware_build_pending / hardware_validation_pending`
 
 Work branch: `work/sheng-24gb-20261208` in `MikuChat/SharkyWoA-sheng`.
-Base main commit: `58ad5c645e563dd8eab35db3f2d737cad8092797`.
-UEFI gitlink remains at upstream `af63beba7c1d3f5c0b5f51cdc21653ce52011d13`.
-No tablet flashing, rebooting, repartitioning or permanent boot installation was performed.
+The initial 2026-12-08 checkpoint used main commit `58ad5c645e563dd8eab35db3f2d737cad8092797` and UEFI commit `af63beba7c1d3f5c0b5f51cdc21653ce52011d13`.
+
+On 2026-12-09 the branch synced upstream v1.5.3 at `5449fa96cce8dea1203a8c8de34d9e56190b8314` and its UEFI submodule at `085ece56481153e77a8d3d12c962f190005a3061`. The existing 24GB patch applies cleanly to that UEFI revision. A full firmware build and device validation are still pending.
 
 ## Device facts and missing evidence
 
@@ -25,7 +25,7 @@ No live device evidence was collected in this session. Missing inputs are the re
 6. Disabled automatic GPT/slot mutation, unattended WinPE fast path and countdown in the probe; require explicit menu selection.
 7. Wrote the installation/128GB audit, adaptation choices, provenance and patch/build instructions.
 
-## Validation performed
+## Initial checkpoint validation (2026-12-08)
 
 | Check | Result |
 | --- | --- |
